@@ -9,8 +9,10 @@ current `main`. Kilix runs the same commit as `kilix rtsp` (aliases `cameras`,
 `camera`), cloning it into
 `~/.local/gpu_terminal/sources/kilix-modules/kilix-rtsp` with its submodules
 and building it on first use. kilix-nvr and kilix-object-detect carry it as a
-submodule. No camera definitions ship with it, and the optional detector model
-downloads on first use through `kilix install yolox`.
+submodule. No camera definitions ship with it. The optional detector runtime
+is installed with `kilix install yolox`; its model downloads on first use,
+except on Plebian-OS 0.2.3, whose offline default model bundle installs the
+YOLOX models at first boot.
 
 ## What it does
 
