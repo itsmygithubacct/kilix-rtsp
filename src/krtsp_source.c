@@ -52,6 +52,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#define KRTSP_LOG_ROTATE_BYTES (16LL * 1024 * 1024)
+
 extern char **environ;
 
 struct krtsp_source {
@@ -442,6 +444,17 @@ static int open_log_fd(const char *path)
     int fd = -1;
 
     if (path != NULL) {
+        struct stat info;
+
+        /* One generation kept: a camera that warns on every packet fills
+         * a disk through this file long before anyone reads it. */
+        if (stat(path, &info) == 0 && info.st_size > KRTSP_LOG_ROTATE_BYTES) {
+            char old[4096];
+
+            if (snprintf(old, sizeof(old), "%s.1", path) < (int)sizeof(old)) {
+                (void)rename(path, old);
+            }
+        }
         fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     }
     if (fd < 0) {
@@ -502,35 +515,6 @@ static bool input_manifest_path(krtsp_source *source)
     return true;
 }
 
-/* Mask the password in every scheme://user:password@ in `line`. */
-static void redact_line(char *line)
-{
-    char *scan = line;
-
-    while ((scan = strstr(scan, "://")) != NULL) {
-        char *start = scan + 3;
-        char *end = start;
-        char *colon = NULL;
-
-        while (*end != '\0' && *end != '@' && *end != '/' && *end != ' ' &&
-               *end != '\'' && *end != '"' && *end != '\n') {
-            if (*end == ':' && colon == NULL) {
-                colon = end;
-            }
-            end++;
-        }
-        if (*end == '@' && colon != NULL && end > colon + 1) {
-            const size_t tail = strlen(end) + 1u;
-
-            memcpy(colon + 1, "***", 3u);
-            memmove(colon + 4, end, tail);
-            scan = colon + 4;
-        } else {
-            scan = start;
-        }
-    }
-}
-
 typedef struct stderr_relay {
     int in;
     int out;
@@ -560,12 +544,14 @@ static void *relay_stderr(void *argument)
         for (size_t i = 0u; i < used; i++) {
             if (line[i] == '\n' || i + 1u == sizeof(line) - 64u - 1u) {
                 char piece[sizeof(line)];
+                char safe[sizeof(line) * 2u];
                 const size_t length = i + 1u - start;
 
                 memcpy(piece, line + start, length);
                 piece[length] = '\0';
-                redact_line(piece);
-                (void)!write(relay->out, piece, strlen(piece));
+                if (krtsp_redact_text(piece, safe, sizeof(safe))) {
+                    (void)!write(relay->out, safe, strlen(safe));
+                }
                 start = i + 1u;
             }
         }
@@ -573,9 +559,12 @@ static void *relay_stderr(void *argument)
         used -= start;
     }
     if (used > 0u) {
+        char safe[sizeof(line) * 2u];
+
         line[used] = '\0';
-        redact_line(line);
-        (void)!write(relay->out, line, strlen(line));
+        if (krtsp_redact_text(line, safe, sizeof(safe))) {
+            (void)!write(relay->out, safe, strlen(safe));
+        }
     }
     (void)close(relay->in);
     (void)close(relay->out);
