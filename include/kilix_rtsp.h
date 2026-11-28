@@ -194,6 +194,16 @@ typedef struct krtsp_args_request {
      * recent few entries; it is a liveness signal, not an index.
      */
     const char *segment_list;
+
+    /*
+     * Private input manifest written by krtsp_write_input_file().
+     *
+     * When set, the camera URL is not placed on the command line: ffmpeg
+     * reads it from this ffconcat file instead, together with the RTSP
+     * options, so the password never appears in the process list where
+     * every local user can read it.  NULL puts the URL in argv as before.
+     */
+    const char *input_file;
 } krtsp_args_request;
 
 /* Bounds for krtsp_build_argv() callers sizing their own storage.
@@ -246,6 +256,18 @@ bool krtsp_url_redact(const char *url, char *out, size_t capacity);
  * exposed for tests and for anyone building a command by hand.
  */
 bool krtsp_url_escape_password(const char *url, char *out, size_t capacity);
+
+/* True when the URL carries a username or password. */
+bool krtsp_url_has_userinfo(const char *url);
+
+/*
+ * Write the request's input as a single-entry ffconcat manifest at
+ * `path`, mode 0600, replacing any previous file atomically.  The RTSP
+ * options that would otherwise be command-line flags go in the manifest
+ * too.  Returns false, with nothing left at `path`, on any failure.
+ */
+bool krtsp_write_input_file(const krtsp_args_request *request,
+                            const char *path);
 
 /* ---------------------------- frame handoff ----------------------------- */
 
