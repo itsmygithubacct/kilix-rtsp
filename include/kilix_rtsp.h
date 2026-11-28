@@ -257,6 +257,13 @@ bool krtsp_url_redact(const char *url, char *out, size_t capacity);
  */
 bool krtsp_url_escape_password(const char *url, char *out, size_t capacity);
 
+/*
+ * Copy free text - an ffmpeg log line - into `out` with the password of
+ * every scheme://user:password@ masked as ***.  Returns false, with
+ * `out` empty, when the result does not fit.
+ */
+bool krtsp_redact_text(const char *text, char *out, size_t capacity);
+
 /* True when the URL carries a username or password. */
 bool krtsp_url_has_userinfo(const char *url);
 

@@ -739,6 +739,28 @@ test_input_file_keeps_the_url_off_argv(void)
     return true;
 }
 
+static bool
+test_log_text_is_redacted(void)
+{
+    char out[256];
+
+    CHECK(krtsp_redact_text("Impossible to open 'rtsp://u:p@10.0.0.1:554/a'",
+                            out, sizeof(out)));
+    CHECK(strcmp(out, "Impossible to open 'rtsp://u:***@10.0.0.1:554/a'") == 0);
+    CHECK(krtsp_redact_text("x rtsp://u:a@b@h/1 and rtsps://v:hunter2@h2/2\n",
+                            out, sizeof(out)));
+    CHECK(strstr(out, "hunter2") == NULL);
+    CHECK(strstr(out, "a@b") == NULL);
+    CHECK(strcmp(out, "x rtsp://u:***@h/1 and rtsps://v:***@h2/2\n") == 0);
+    CHECK(krtsp_redact_text("rtsp://h:554/no-secret", out, sizeof(out)));
+    CHECK(strcmp(out, "rtsp://h:554/no-secret") == 0);
+    CHECK(krtsp_redact_text("plain text, no url", out, sizeof(out)));
+    CHECK(strcmp(out, "plain text, no url") == 0);
+    CHECK(!krtsp_redact_text("rtsp://u:p@h/x", out, 8u));
+    CHECK(out[0] == '\0');
+    return true;
+}
+
 typedef struct test_case {
     const char *name;
     test_function function;
@@ -766,6 +788,7 @@ main(void)
         {"url redaction", test_url_redaction},
         {"password escaping", test_password_escaping},
         {"argv escapes the url", test_argv_escapes_the_url},
+        {"log text is redacted", test_log_text_is_redacted},
         {"input file keeps the url off argv",
          test_input_file_keeps_the_url_off_argv}
     };

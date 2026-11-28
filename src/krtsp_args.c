@@ -696,3 +696,78 @@ bool krtsp_write_input_file(const krtsp_args_request *request,
     }
     return true;
 }
+
+static bool url_stop(char c)
+{
+    return c == '\0' || c == '@' || c == '/' || c == ' ' || c == '\'' ||
+           c == '"' || c == '\n' || c == '\t';
+}
+
+bool krtsp_redact_text(const char *text, char *out, size_t capacity)
+{
+    size_t used = 0u;
+    const char *at = text;
+
+    if (out == NULL || capacity == 0u) {
+        return false;
+    }
+    out[0] = '\0';
+    if (text == NULL) {
+        return false;
+    }
+    while (*at != '\0') {
+        const char *scheme = strstr(at, "://");
+        const char *copy_to;
+        const char *resume;
+
+        if (scheme == NULL) {
+            copy_to = at + strlen(at);
+            resume = copy_to;
+        } else {
+            const char *start = scheme + 3;
+            const char *end = start;
+            const char *colon = NULL;
+
+            /* The userinfo ends at the LAST '@' before the path, so a
+             * password containing '@' is masked whole. */
+            const char *last_at = NULL;
+
+            for (const char *c = start; *c != '\0' && *c != '/' &&
+                 *c != ' ' && *c != '\'' && *c != '"' && *c != '\n' &&
+                 *c != '\t'; c++) {
+                if (*c == '@') {
+                    last_at = c;
+                }
+            }
+            for (end = start; !url_stop(*end); end++) {
+                if (*end == ':' && colon == NULL) {
+                    colon = end;
+                }
+            }
+            if (last_at != NULL && colon != NULL && colon < last_at) {
+                copy_to = colon + 1;
+                resume = last_at;
+            } else {
+                copy_to = start;
+                resume = start;
+            }
+        }
+        {
+            const size_t span = (size_t)(copy_to - at);
+
+            if (used + span + 4u > capacity) {
+                out[0] = '\0';
+                return false;
+            }
+            memcpy(out + used, at, span);
+            used += span;
+            if (resume != copy_to) {
+                memcpy(out + used, "***", 3u);
+                used += 3u;
+            }
+        }
+        at = resume;
+    }
+    out[used] = '\0';
+    return true;
+}
