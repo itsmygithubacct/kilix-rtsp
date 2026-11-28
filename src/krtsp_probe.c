@@ -4,15 +4,22 @@
 
 #include "krtsp_exec.h"
 
+#include "kilix_rtsp.h"
+
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
                       size_t capacity, int timeout_ms)
 {
     const char *binary = getenv("KILIX_RTSP_FFPROBE");
-    char *argv[24];
+    char *argv[32];
     size_t at = 0u;
+    char directory[] = "/tmp/kilix-rtsp-probe-XXXXXX";
+    char manifest[64] = "";
+    int result;
 
     if (url == NULL || url[0] == '\0') {
         return KRTSP_EXEC_ERROR;
@@ -24,6 +31,31 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
     argv[at++] = (char *)"-hide_banner";
     argv[at++] = (char *)"-loglevel";
     argv[at++] = (char *)"error";
+    /* Credentials stay off the command line, as for every other spawn. */
+    if (krtsp_url_has_userinfo(url) &&
+        (strncmp(url, "rtsp://", 7) == 0 || strncmp(url, "rtsps://", 8) == 0)) {
+        krtsp_args_request request;
+
+        krtsp_args_request_init(&request);
+        request.url = url;
+        if (mkdtemp(directory) == NULL) {
+            return KRTSP_EXEC_ERROR;
+        }
+        (void)snprintf(manifest, sizeof(manifest), "%s/in.ffconcat",
+                       directory);
+        if (!krtsp_write_input_file(&request, manifest)) {
+            (void)rmdir(directory);
+            return KRTSP_EXEC_ERROR;
+        }
+        argv[at++] = (char *)"-f";
+        argv[at++] = (char *)"concat";
+        argv[at++] = (char *)"-safe";
+        argv[at++] = (char *)"0";
+        argv[at++] = (char *)"-protocol_whitelist";
+        argv[at++] = (char *)"file,rtsp,rtsps,tcp,udp,rtp,tls,crypto";
+        force_tcp = false;
+        url = manifest;
+    }
     if (force_tcp) {
         argv[at++] = (char *)"-rtsp_transport";
         argv[at++] = (char *)"tcp";
@@ -31,8 +63,9 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
     /* A socket timeout is a socket option: the file protocol has none, and
      * ffprobe exits rather than ignoring an option it does not know.  So a
      * local recording could not be probed at all. */
-    if (strncmp(url, "rtsp://", 7) == 0 || strncmp(url, "rtsps://", 8) == 0 ||
-        strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0) {
+    if (manifest[0] == '\0' &&
+        (strncmp(url, "rtsp://", 7) == 0 || strncmp(url, "rtsps://", 8) == 0 ||
+        strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0)) {
         argv[at++] = (char *)"-timeout";
         argv[at++] = (char *)"5000000";
     }
@@ -51,5 +84,10 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
     argv[at++] = (char *)url;
     argv[at] = NULL;
 
-    return krtsp_exec_capture(binary, argv, output, capacity, timeout_ms);
+    result = krtsp_exec_capture(binary, argv, output, capacity, timeout_ms);
+    if (manifest[0] != '\0') {
+        (void)unlink(manifest);
+        (void)rmdir(directory);
+    }
+    return result;
 }

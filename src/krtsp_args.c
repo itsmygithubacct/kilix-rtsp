@@ -37,6 +37,9 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 void krtsp_args_request_init(krtsp_args_request *request)
 {
@@ -61,6 +64,7 @@ void krtsp_args_request_init(krtsp_args_request *request)
     request->record_audio = false;
     request->segment_mkdir = false;
     request->segment_list = NULL;
+    request->input_file = NULL;
 }
 
 /* Append one NUL-terminated argument, pointing the next argv slot at it. */
@@ -197,7 +201,16 @@ size_t krtsp_build_argv(
     push_arg(&writer, "-nostdin");
 
     /* Input. */
-    if (network_input) {
+    if (network_input && request->input_file != NULL) {
+        /* The URL and its RTSP options are in the private manifest; the
+         * only input argument anyone can see is its path. */
+        push_arg(&writer, "-f");
+        push_arg(&writer, "concat");
+        push_arg(&writer, "-safe");
+        push_arg(&writer, "0");
+        push_arg(&writer, "-protocol_whitelist");
+        push_arg(&writer, "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto");
+    } else if (network_input) {
         /*
          * RTSP options go to RTSP inputs only.
          *
@@ -254,7 +267,9 @@ size_t krtsp_build_argv(
         push_arg(&writer, "low_delay");
     }
     push_arg(&writer, "-i");
-    {
+    if (network_input && request->input_file != NULL) {
+        push_arg(&writer, request->input_file);
+    } else {
         /* Escape the password rather than trusting the caller to have
          * done it.  An unescaped '@' or '/' in a password does not fail
          * loudly: ffmpeg parses a different host out of the URL and
@@ -575,5 +590,109 @@ bool krtsp_url_redact(const char *url, char *out, size_t capacity)
         prefix += sizeof(mask) - 1u;
     }
     memcpy(out + prefix, at, strlen(at) + 1u);
+    return true;
+}
+
+bool krtsp_url_has_userinfo(const char *url)
+{
+    const char *colon;
+    const char *at;
+
+    return url != NULL && find_userinfo(url, &colon, &at);
+}
+
+/* ffconcat quoting: single quotes, with an embedded quote written as
+ * '\''.  Returns false when the result does not fit. */
+static bool quote_concat(const char *text, char *out, size_t capacity)
+{
+    size_t used = 0u;
+
+    if (capacity < 3u) {
+        return false;
+    }
+    out[used++] = '\'';
+    for (const char *c = text; *c != '\0'; c++) {
+        if (*c == '\n' || *c == '\r') {
+            return false;
+        }
+        if (*c == '\'') {
+            if (used + 4u >= capacity) {
+                return false;
+            }
+            memcpy(out + used, "'\\''", 4u);
+            used += 4u;
+            continue;
+        }
+        if (used + 1u >= capacity) {
+            return false;
+        }
+        out[used++] = *c;
+    }
+    if (used + 2u > capacity) {
+        return false;
+    }
+    out[used++] = '\'';
+    out[used] = '\0';
+    return true;
+}
+
+bool krtsp_write_input_file(const krtsp_args_request *request,
+                            const char *path)
+{
+    char escaped[KRTSP_ARGV_STORAGE_MAX];
+    char quoted[KRTSP_ARGV_STORAGE_MAX * 2];
+    char temporary[4096];
+    char body[KRTSP_ARGV_STORAGE_MAX * 3];
+    int printed;
+    int fd;
+    size_t length;
+    size_t written = 0u;
+
+    if (request == NULL || request->url == NULL || path == NULL) {
+        return false;
+    }
+    if (!krtsp_url_escape_password(request->url, escaped, sizeof(escaped)) ||
+        !quote_concat(escaped, quoted, sizeof(quoted))) {
+        return false;
+    }
+    printed = snprintf(body, sizeof(body),
+                       "ffconcat version 1.0\n"
+                       "file %s\n"
+                       "option user_agent kilix-rtsp/%d.%d.%d\n"
+                       "option rtsp_transport tcp\n"
+                       "option %s 10000000\n",
+                       quoted, KILIX_RTSP_VERSION_MAJOR,
+                       KILIX_RTSP_VERSION_MINOR, KILIX_RTSP_VERSION_PATCH,
+                       request->legacy_timeout_flag ? "stimeout" : "timeout");
+    if (printed < 0 || (size_t)printed >= sizeof(body)) {
+        return false;
+    }
+    printed = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
+    if (printed < 0 || (size_t)printed >= sizeof(temporary)) {
+        return false;
+    }
+    (void)unlink(temporary);
+    fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    length = strlen(body);
+    while (written < length) {
+        const ssize_t step = write(fd, body + written, length - written);
+
+        if (step < 0 && errno == EINTR) {
+            continue;
+        }
+        if (step <= 0) {
+            (void)close(fd);
+            (void)unlink(temporary);
+            return false;
+        }
+        written += (size_t)step;
+    }
+    if (close(fd) != 0 || rename(temporary, path) != 0) {
+        (void)unlink(temporary);
+        return false;
+    }
     return true;
 }

@@ -2,6 +2,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define CHECK(condition)                                                      \
     do {                                                                      \
@@ -689,6 +692,53 @@ test_role_rejections(void)
 
 typedef bool (*test_function)(void);
 
+static bool
+test_input_file_keeps_the_url_off_argv(void)
+{
+    krtsp_args_request request;
+    char directory[] = "/tmp/krtsp-test-XXXXXX";
+    char path[128];
+    char body[1024];
+    struct stat info;
+    FILE *file;
+    size_t count;
+    size_t length;
+
+    CHECK(krtsp_url_has_userinfo(sample_url));
+    CHECK(!krtsp_url_has_userinfo("rtsp://203.0.113.9/ch1"));
+    CHECK(mkdtemp(directory) != NULL);
+    (void)snprintf(path, sizeof(path), "%s/in.ffconcat", directory);
+    krtsp_args_request_init(&request);
+    request.url = "rtsp://operator:it's@1/x@203.0.113.9:554/ch1";
+    CHECK(krtsp_write_input_file(&request, path));
+    CHECK(stat(path, &info) == 0);
+    CHECK((info.st_mode & 0777) == 0600);
+    file = fopen(path, "r");
+    CHECK(file != NULL);
+    length = fread(body, 1u, sizeof(body) - 1u, file);
+    (void)fclose(file);
+    body[length] = '\0';
+    (void)unlink(path);
+    (void)rmdir(directory);
+    CHECK(strncmp(body, "ffconcat version 1.0\n", 21) == 0);
+    CHECK(strstr(body, "file 'rtsp://operator:it%27s@") != NULL);
+    CHECK(strstr(body, "option rtsp_transport tcp\n") != NULL);
+    CHECK(strstr(body, "option timeout 10000000\n") != NULL);
+
+    request.url = sample_url;
+    request.input_file = "/run/user/1/kilix-rtsp/1-0.ffconcat";
+    count = build(&request);
+    CHECK(count > 0u);
+    for (size_t index = 0u; index < count; ++index) {
+        CHECK(strstr(argv[index], "hunter2") == NULL);
+        CHECK(strstr(argv[index], "203.0.113.9") == NULL);
+    }
+    CHECK(has_pair(count, "-f", "concat"));
+    CHECK(has_pair(count, "-i", "/run/user/1/kilix-rtsp/1-0.ffconcat"));
+    CHECK(!has_arg(count, "-rtsp_transport"));
+    return true;
+}
+
 typedef struct test_case {
     const char *name;
     test_function function;
@@ -715,7 +765,9 @@ main(void)
         {"role rejections", test_role_rejections},
         {"url redaction", test_url_redaction},
         {"password escaping", test_password_escaping},
-        {"argv escapes the url", test_argv_escapes_the_url}
+        {"argv escapes the url", test_argv_escapes_the_url},
+        {"input file keeps the url off argv",
+         test_input_file_keeps_the_url_off_argv}
     };
     size_t passed = 0u;
 

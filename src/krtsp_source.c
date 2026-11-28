@@ -69,6 +69,7 @@ struct krtsp_source {
     unsigned roles;
     bool segment_mkdir;
     char segment_list[512];        /* manifest ffmpeg rewrites per segment */
+    char input_path[512];          /* private ffconcat holding the URL */
     /* The manifest's own mtime is wall-clock; when we last saw it change
      * is monotonic.  Only the second can be compared against the tick,
      * and mixing them is how a clock adjustment becomes a restart loop. */
@@ -453,6 +454,175 @@ static int open_log_fd(const char *path)
     return fd;
 }
 
+/*
+ * Where a credentialed URL is handed to ffmpeg.
+ *
+ * A URL on the command line is world-readable through /proc for as long
+ * as the process lives, so a camera password in argv is a password every
+ * local account can read.  The manifest lives in the user's runtime
+ * directory, which nobody else can enter, and the file itself is 0600.
+ */
+static bool input_manifest_path(krtsp_source *source)
+{
+    static atomic_uint serial;
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char directory[400];
+    int printed;
+    struct stat info;
+
+    if (source->input_path[0] != '\0') {
+        return true;
+    }
+    if (runtime != NULL && runtime[0] == '/') {
+        printed = snprintf(directory, sizeof(directory), "%s/kilix-rtsp",
+                           runtime);
+    } else {
+        printed = snprintf(directory, sizeof(directory), "/tmp/kilix-rtsp-%u",
+                           (unsigned)geteuid());
+    }
+    if (printed < 0 || (size_t)printed >= sizeof(directory)) {
+        return false;
+    }
+    if (mkdir(directory, 0700) != 0 && errno != EEXIST) {
+        return false;
+    }
+    /* Refuse a directory someone else made or can enter: the point is
+     * that nobody else can read what goes in it. */
+    if (lstat(directory, &info) != 0 || !S_ISDIR(info.st_mode) ||
+        info.st_uid != geteuid() || (info.st_mode & 077) != 0) {
+        return false;
+    }
+    printed = snprintf(source->input_path, sizeof(source->input_path),
+                       "%s/%ld-%u.ffconcat", directory, (long)getpid(),
+                       atomic_fetch_add(&serial, 1u));
+    if (printed < 0 || (size_t)printed >= sizeof(source->input_path)) {
+        source->input_path[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+/* Mask the password in every scheme://user:password@ in `line`. */
+static void redact_line(char *line)
+{
+    char *scan = line;
+
+    while ((scan = strstr(scan, "://")) != NULL) {
+        char *start = scan + 3;
+        char *end = start;
+        char *colon = NULL;
+
+        while (*end != '\0' && *end != '@' && *end != '/' && *end != ' ' &&
+               *end != '\'' && *end != '"' && *end != '\n') {
+            if (*end == ':' && colon == NULL) {
+                colon = end;
+            }
+            end++;
+        }
+        if (*end == '@' && colon != NULL && end > colon + 1) {
+            const size_t tail = strlen(end) + 1u;
+
+            memcpy(colon + 1, "***", 3u);
+            memmove(colon + 4, end, tail);
+            scan = colon + 4;
+        } else {
+            scan = start;
+        }
+    }
+}
+
+typedef struct stderr_relay {
+    int in;
+    int out;
+} stderr_relay;
+
+/* Copies a child's stderr to the log one line at a time with passwords
+ * masked.  Owns both descriptors and ends at EOF, when the child exits. */
+static void *relay_stderr(void *argument)
+{
+    stderr_relay *relay = argument;
+    char line[4096 + 64];
+    size_t used = 0u;
+
+    for (;;) {
+        const ssize_t got = read(relay->in, line + used,
+                                 sizeof(line) - 64u - 1u - used);
+        size_t start = 0u;
+
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            break;
+        }
+        used += (size_t)got;
+        line[used] = '\0';
+        for (size_t i = 0u; i < used; i++) {
+            if (line[i] == '\n' || i + 1u == sizeof(line) - 64u - 1u) {
+                char piece[sizeof(line)];
+                const size_t length = i + 1u - start;
+
+                memcpy(piece, line + start, length);
+                piece[length] = '\0';
+                redact_line(piece);
+                (void)!write(relay->out, piece, strlen(piece));
+                start = i + 1u;
+            }
+        }
+        memmove(line, line + start, used - start);
+        used -= start;
+    }
+    if (used > 0u) {
+        line[used] = '\0';
+        redact_line(line);
+        (void)!write(relay->out, line, strlen(line));
+    }
+    (void)close(relay->in);
+    (void)close(relay->out);
+    free(relay);
+    return NULL;
+}
+
+/* Replace *err_fd with the write end of a pipe whose reader masks
+ * passwords.  On failure the original descriptor is left in place. */
+static void start_stderr_relay(int *err_fd)
+{
+    int fds[2];
+    stderr_relay *relay;
+    pthread_t thread;
+    pthread_attr_t attributes;
+    int write_end;
+
+    if (!pipe_cloexec(fds)) {
+        return;
+    }
+    relay = malloc(sizeof(*relay));
+    write_end = fcntl(fds[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (relay == NULL || write_end < 0 ||
+        pthread_attr_init(&attributes) != 0) {
+        free(relay);
+        if (write_end >= 0) {
+            (void)close(write_end);
+        }
+        (void)close(fds[0]);
+        (void)close(fds[1]);
+        return;
+    }
+    (void)close(fds[1]);
+    relay->in = fds[0];
+    relay->out = *err_fd;
+    (void)pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&thread, &attributes, relay_stderr, relay) != 0) {
+        (void)pthread_attr_destroy(&attributes);
+        (void)close(fds[0]);
+        (void)close(write_end);
+        free(relay);
+        return;
+    }
+    (void)pthread_attr_destroy(&attributes);
+    *err_fd = write_end;
+}
+
 static pid_t spawn_child(krtsp_source *source, int *read_fd)
 {
     char *argv[KRTSP_ARGV_MAX];
@@ -471,6 +641,18 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
 
     *read_fd = -1;
     fill_args_request(source, &request);
+    if (krtsp_url_has_userinfo(request.url) &&
+        (strncmp(request.url, "rtsp://", 7) == 0 ||
+         strncmp(request.url, "rtsps://", 8) == 0)) {
+        /* Refuse rather than fall back to argv: a camera that cannot be
+         * opened privately is an outage the supervisor retries, while a
+         * fallback is a password published to every local account. */
+        if (!input_manifest_path(source) ||
+            !krtsp_write_input_file(&request, source->input_path)) {
+            return -1;
+        }
+        request.input_file = source->input_path;
+    }
 
     if (krtsp_build_argv(&request, argv, KRTSP_ARGV_MAX, storage,
                          sizeof(storage)) == 0u) {
@@ -483,6 +665,9 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
         goto fail;
     }
     err_fd = open_log_fd(source->options.log_path);
+    if (err_fd >= 0) {
+        start_stderr_relay(&err_fd);
+    }
     if (err_fd < 0 || posix_spawn_file_actions_init(&actions) != 0) {
         goto fail;
     }
@@ -939,6 +1124,9 @@ static void free_source_storage(krtsp_source *source)
 {
     if (source == NULL) {
         return;
+    }
+    if (source->input_path[0] != '\0') {
+        (void)unlink(source->input_path);
     }
     krtsp_frame_free(source->frame);
     free(source->owned_record_pattern);

@@ -174,7 +174,7 @@ static bool test_exit_status_is_preserved(void)
 static bool test_arguments_are_literal(void)
 {
     static const char url[] =
-        "rtsp://user:pass@example.invalid/a;touch should-not-run";
+        "rtsp://example.invalid/a;touch should-not-run";
     char output[1024];
 
     set_mode("validate");
