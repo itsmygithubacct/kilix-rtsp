@@ -205,6 +205,13 @@ size_t krtsp_build_argv(
     /* Without this ffmpeg competes with the viewer for terminal input. */
     push_arg(&writer, "-nostdin");
 
+    /* Each camera owns a process. Keep simple scaling and raw packet
+     * output from each starting another machine-sized pool. */
+    if (roles & (unsigned)KRTSP_ROLE_DECODE) {
+        push_arg(&writer, "-filter_threads");
+        push_arg(&writer, "1");
+    }
+
     /* Input. */
     if ((network_input || is_http_url(request->url)) && request->input_file != NULL) {
         /* The URL and its RTSP options are in the private manifest; the
@@ -296,6 +303,8 @@ size_t krtsp_build_argv(
     if ((roles & (unsigned)KRTSP_ROLE_DECODE) != 0u) {
     push_arg(&writer, "-avoid_negative_ts");
     push_arg(&writer, "make_zero");
+    push_arg(&writer, "-threads:v");
+    push_arg(&writer, "1");
     push_arg(&writer, "-an");
     push_arg(&writer, "-f");
     push_arg(&writer, "rawvideo");
