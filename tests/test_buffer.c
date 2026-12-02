@@ -1,3 +1,4 @@
+#include "krtsp_segments_internal.h"
 #include "kilix_rtsp.h"
 
 #include <dirent.h>
@@ -315,6 +316,40 @@ static bool test_changed_free_space(void)
     return true;
 }
 
+static unsigned traversals;
+DIR *__real_opendir(const char *path);
+DIR *__wrap_opendir(const char *path);
+DIR *__wrap_opendir(const char *path)
+{
+    ++traversals;
+    return __real_opendir(path);
+}
+
+static bool test_complete_refresh(void)
+{
+    krtsp_buffer_plan plan = {true, UINT64_MAX, 0, 0, false};
+    CHECK(make_scratch());
+    for (int i = 0; i < 4097; ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), "2026-01-01_%02d.%02d.%02d.mkv",
+                 i/3600, (i/60)%60, i%60);
+        CHECK(put(name, 1u));
+    }
+    for (int i = 0; i < 2; i++) {
+        size_t count, removed;
+        uint64_t bytes;
+        traversals = 0;
+        krtsp_segment *all = krtsp_refresh_segments(scratch, &plan, 0, 2, &count, &bytes, &removed);
+        CHECK(all && count == 4097 && bytes == 4097 && removed == 0);
+        CHECK(strcmp(all[0].name, "2026-01-01_00.00.00.mkv") == 0);
+        CHECK(strcmp(all[count-1].name, "2026-01-01_01.08.16.mkv") == 0);
+        CHECK(traversals == 1);
+        free(all);
+    }
+    clear_scratch();
+    return true;
+}
+
 static time_t start_of(const char *name)
 {
     krtsp_segment found[8];
@@ -487,6 +522,7 @@ int
 main(void)
 {
     static const test_case tests[] = {
+        {"complete refresh", test_complete_refresh},
         {"changed free space", test_changed_free_space},
         {"parse accepts sizes and durations",
          test_parse_accepts_sizes_and_durations},

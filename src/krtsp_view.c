@@ -32,6 +32,10 @@
 
 #include <errno.h>
 #include <limits.h>
+#include "krtsp_segments_internal.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -243,7 +247,6 @@ static void consume_input(kittyts_session *session)
 #define DETECT_INTERVAL_MS 200
 /* Boxes for a frame that is this old are no longer where the thing is. */
 #define DETECT_STALE_MS 2500
-#define SEGMENT_TABLE_MAX 4096
 #define SEGMENT_SECONDS 10
 
 typedef struct view_input {
@@ -644,6 +647,13 @@ typedef struct view_state {
     size_t segment_count;
     uint64_t buffer_bytes;
     long long scanned_at;
+    pthread_t scan_thread;
+    bool scan_running;
+    atomic_bool scan_ready;
+    krtsp_segment *next_segments;
+    size_t next_count;
+    uint64_t next_bytes;
+    bool next_disk_full;
 
     krtsp_source *replay;            /* a segment being played, or NULL */
     char replay_name[KRTSP_SEGMENT_NAME_MAX];
@@ -669,19 +679,50 @@ static void set_notice(view_state *view, long long now_ms, const char *text)
     view->notice_until = now_ms + NOTICE_MS;
 }
 
-static void rescan(view_state *view, time_t now)
+/* The UI owns the current snapshot. The scan thread owns the next one
+ * until joined; the recording path and plan stay fixed while it runs. */
+static void *scan_history(void *opaque)
 {
-    view->segment_count = 0u;
-    view->buffer_bytes = 0u;
-    if (!view->buffering) {
-        return;
+    view_state *view = opaque;
+    size_t removed;
+    uint64_t available, disk_size;
+    view->next_segments = krtsp_refresh_segments(view->buffer_dir, &view->plan,
+        time(NULL), 2u, &view->next_count, &view->next_bytes, &removed);
+    view->next_disk_full = krtsp_buffer_disk(view->buffer_dir, &available, &disk_size) &&
+                           available <= view->plan.reserve_bytes;
+    atomic_store(&view->scan_ready, true);
+    return NULL;
+}
+
+static void end_scan(view_state *view)
+{
+    if (view->scan_running) {
+        pthread_join(view->scan_thread, NULL);
+        view->scan_running = false;
     }
-    (void)krtsp_segments_prune(view->buffer_dir, &view->plan, now, 2u);
-    view->segment_count = krtsp_segments_scan(
-        view->buffer_dir, view->segments, SEGMENT_TABLE_MAX);
-    for (size_t index = 0u; index < view->segment_count; ++index) {
-        view->buffer_bytes += view->segments[index].bytes;
+    free(view->next_segments);
+    view->next_segments = NULL;
+}
+
+static bool refresh_history(view_state *view)
+{
+    if (view->scan_running) {
+        if (!atomic_load(&view->scan_ready)) return false;
+        pthread_join(view->scan_thread, NULL);
+        view->scan_running = false;
+        if (view->next_count != SIZE_MAX) {
+            free(view->segments);
+            view->segments = view->next_segments;
+            view->next_segments = NULL;
+            view->segment_count = view->next_count;
+            view->buffer_bytes = view->next_bytes;
+        }
+        if (view->next_disk_full) return true;
     }
+    atomic_store(&view->scan_ready, false);
+    view->scan_running = pthread_create(&view->scan_thread, NULL, scan_history, view) == 0;
+    /* Without a retention worker, the segment writer cannot enforce its reserve. */
+    return !view->scan_running;
 }
 
 static time_t oldest_start(const view_state *view)
@@ -869,8 +910,8 @@ int krtsp_view_run(const char *url, const char *label,
      * the camera sees one client, the segments are the camera's own
      * bitstream copied to disk, and nothing is re-encoded.
      */
-    view.segments = calloc(SEGMENT_TABLE_MAX, sizeof(*view.segments));
-    if (view.segments != NULL && is_live_source(url) && options != NULL &&
+    atomic_init(&view.scan_ready, false);
+    if (is_live_source(url) && options != NULL &&
         options->buffer.kind != KRTSP_BUFFER_OFF) {
         uint64_t free_bytes = 0u;
         uint64_t total_bytes = 0u;
@@ -1070,10 +1111,7 @@ int krtsp_view_run(const char *url, const char *label,
          * second: that is also when retention runs. */
         if (view.buffering && now_ms - view.scanned_at >= 1000) {
             view.scanned_at = now_ms;
-            rescan(&view, now);
-            uint64_t available, disk_size;
-            if (krtsp_buffer_disk(view.buffer_dir, &available, &disk_size) &&
-                available <= view.plan.reserve_bytes) {
+            if (refresh_history(&view)) {
                 /* Even the protected live edge no longer fits. Stop the
                  * segment writer before releasing its files; keep the view. */
                 krtsp_source_stop(source);
@@ -1434,6 +1472,7 @@ int krtsp_view_run(const char *url, const char *label,
     free(present_buffer);
     free(view.frozen);
     krtsp_source_stop(source);
+    end_scan(&view);
     krtsp_buffer_dir_remove(view.buffer_dir);
     free(view.segments);
     kittyts_stop(&session);
