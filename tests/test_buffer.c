@@ -215,7 +215,15 @@ static bool exists(const char *name)
 
 static void clear_scratch(void)
 {
-    krtsp_buffer_dir_remove(scratch);
+    DIR *d = opendir(scratch);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+            (void)unlinkat(dirfd(d), e->d_name, 0);
+    }
+    closedir(d);
+    rmdir(scratch);
 }
 
 static bool test_scan_orders_and_ignores_the_rest(void)
@@ -317,12 +325,12 @@ static bool test_changed_free_space(void)
 }
 
 static unsigned traversals;
-DIR *__real_opendir(const char *path);
-DIR *__wrap_opendir(const char *path);
-DIR *__wrap_opendir(const char *path)
+DIR *__real_fdopendir(int fd);
+DIR *__wrap_fdopendir(int fd);
+DIR *__wrap_fdopendir(int fd)
 {
     ++traversals;
-    return __real_opendir(path);
+    return __real_fdopendir(fd);
 }
 
 static bool test_complete_refresh(void)
@@ -479,7 +487,22 @@ static bool test_directories_are_private_per_process_and_swept(void)
         CHECK(file != NULL);
         (void)fclose(file);
     }
+    char linkpath[640], marker[640];
+    CHECK(make_scratch());
+    CHECK(put("2026-01-01_00.00.00.mkv", 1));
+    snprintf(linkpath, sizeof(linkpath), "%.*s/linked.%ld",
+             (int)(strrchr(dir, '/') - dir), dir, (long)child);
+    snprintf(marker, sizeof(marker), "%s/2026-01-01_00.00.00.mkv", scratch);
+    CHECK(symlink(scratch, linkpath) == 0);
+    krtsp_buffer_plan empty = {true, 0, 0, 0, false};
+    size_t pruned = krtsp_segments_prune(linkpath, &empty, 0, 0);
+    krtsp_buffer_dir_remove(linkpath);
+    CHECK(pruned == 0 && access(marker, F_OK) == 0);
     CHECK(krtsp_buffer_sweep() == 1u);
+    CHECK(access(marker, F_OK) == 0);
+    unlink(linkpath);
+    unlink(marker);
+    rmdir(scratch);
     {
         struct stat info;
 
