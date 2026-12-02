@@ -179,7 +179,8 @@ size_t krtsp_detect_parse(
 
         if (!isfinite(at[0]) || !isfinite(at[1]) || !isfinite(at[2]) ||
             !isfinite(at[3]) || !isfinite(at[4]) || !isfinite(at[5]) ||
-            at[0] < 0.0f || at[0] > 1000.0f || at[1] < min_score) {
+            at[0] < 0.0f || at[0] > 1000.0f || truncf(at[0]) != at[0] ||
+            at[1] < 0.0f || at[1] > 1.0f || at[1] < min_score) {
             continue;
         }
         /* [class, score, y0, x0, y1, x1], normalised to the square; the

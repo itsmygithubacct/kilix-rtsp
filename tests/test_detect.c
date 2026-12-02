@@ -168,6 +168,12 @@ static bool test_parse_drops_what_it_should(void)
     CHECK(krtsp_detect_parse(reply, 640, 360, 320, 0.35f, boxes, 20) == 1u);
     CHECK(boxes[0].x0 == 0 && boxes[0].x1 == 640);
     CHECK(boxes[0].y0 == 0 && boxes[0].y1 == 360);
+    reply[0] = 0.5f;
+    CHECK(krtsp_detect_parse(reply, 640, 360, 320, 0.35f, boxes, 20) == 0u);
+    reply[0] = 0.0f;
+    reply[1] = 1.5f;
+    CHECK(krtsp_detect_parse(reply, 640, 360, 320, 0.35f, boxes, 20) == 0u);
+    reply[1] = 0.9f;
     /* Capacity is honoured. */
     CHECK(krtsp_detect_parse(reply, 640, 360, 320, 0.35f, boxes, 0) == 0u);
     return true;
