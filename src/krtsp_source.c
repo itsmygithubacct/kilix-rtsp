@@ -37,6 +37,7 @@
 #include "krtsp_exec.h"
 #include "krtsp_source_internal.h"
 #include "krtsp_tls_internal.h"
+#include "krtsp_segments_internal.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -83,6 +84,9 @@ struct krtsp_source {
      * is monotonic.  Only the second can be compared against the tick,
      * and mixing them is how a clock adjustment becomes a restart loop. */
     long long segment_mtime_ns;       /* supervisor thread only */
+    /* This spawn's recording session: names its segments and publishes
+     * their state.  Supervisor thread only. */
+    krtsp_record_session session;
     _Atomic long long segment_seen_ms;
     _Atomic int record_status;
 
@@ -479,6 +483,9 @@ static void fill_args_request(const krtsp_source *source,
     /* The child sees its end of the timestamp pipe as descriptor 3. */
     request->frame_timestamps = source->timestamps ? "pipe:3" : NULL;
     request->tls = &source->tls;
+    request->record_session = krtsp_record_session_active(&source->session)
+                                  ? source->session.id
+                                  : NULL;
 }
 
 /* Keep the newest TLS refusal for krtsp_source_tls_error(), and put it in
@@ -744,7 +751,7 @@ static bool executable_path(const char *program, char path[PATH_MAX])
 }
 
 static pid_t spawn_recording(const char *program, char *const argv[], int input,
-                             int output, int errors)
+                             int output, int errors, int lease)
 {
     char path[PATH_MAX];
     int fds[2], nullfd;
@@ -767,7 +774,10 @@ static pid_t spawn_recording(const char *program, char *const argv[], int input,
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == parent &&
             dup2(input >= 0 ? input : nullfd, STDIN_FILENO) >= 0 &&
             dup2(output < 0 ? nullfd : output, STDOUT_FILENO) >= 0 &&
-            dup2(errors, STDERR_FILENO) >= 0) {
+            dup2(errors, STDERR_FILENO) >= 0 &&
+            /* The child holds the session lease too, so the segment it
+             * is writing stays active for as long as it can write. */
+            (lease < 0 || fcntl(lease, F_SETFD, 0) == 0)) {
             for (size_t i = 0; i < sizeof(signals)/sizeof(signals[0]); i++)
                 if (sigaction(signals[i], &reset, NULL) != 0) goto child_failure;
             if (sigprocmask(SIG_SETMASK, &empty, NULL) == 0)
@@ -890,7 +900,8 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd, int *stats_fd)
     }
 #ifdef __linux__
     if (err_fd >= 0 && (source->roles & (unsigned)KRTSP_ROLE_RECORD)) {
-        pid = spawn_recording(source->ffmpeg, argv, input_fd, fds[1], err_fd);
+        pid = spawn_recording(source->ffmpeg, argv, input_fd, fds[1], err_fd,
+                              source->session.lease);
         if (pid < 0) goto fail;
         if (input_fd >= 0) close(input_fd);
         close(err_fd);
@@ -924,7 +935,12 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd, int *stats_fd)
             : posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
                                                O_RDONLY, 0)) != 0 ||
         posix_spawn_file_actions_adddup2(&actions, err_fd, STDERR_FILENO) != 0 ||
-        posix_spawn_file_actions_addclose(&actions, err_fd) != 0) {
+        posix_spawn_file_actions_addclose(&actions, err_fd) != 0 ||
+        /* Inherit the session lease where the C library clears
+         * close-on-exec for a descriptor duplicated onto itself. */
+        (source->session.lease >= 0 &&
+         posix_spawn_file_actions_adddup2(&actions, source->session.lease,
+                                          source->session.lease) != 0)) {
         goto actions_fail;
     }
     if (decode) {
@@ -1290,7 +1306,7 @@ static bool writer_advanced(pid_t pid, const char *directory, writer_position *l
         target[used] = '\0';
         if (strncmp(target, directory, len) != 0 ||
             (directory[len-1] != '/' && target[len] != '/') ||
-            strncmp(strrchr(target, '/')+1, ".segments", 9) == 0 ||
+            strrchr(target, '/')[1] == '.' ||
             stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
             continue;
         char info[128], line[128];
@@ -1367,8 +1383,19 @@ static void *supervisor_main(void *argument)
             source->segment_mtime_ns =
                 segment_mtime_ns(source->segment_list);
         }
-        pid = spawn_child(source, &read_fd, &stats_fd);
+        pid = -1;
+        if ((source->roles & (unsigned)KRTSP_ROLE_RECORD) == 0u ||
+            (source->options.record_pattern != NULL &&
+             source->options.record_pattern[0] != '\0') ||
+            krtsp_record_session_begin(&source->session,
+                                       source->options.record_dir)) {
+            /* A recording whose state cannot be published is refused,
+             * like one whose directory cannot be written: pruning relies
+             * on it to tell a finished segment from the one in progress. */
+            pid = spawn_child(source, &read_fd, &stats_fd);
+        }
         if (pid < 0) {
+            krtsp_record_session_end(&source->session);
             set_role_status(source, KRTSP_OFFLINE);
             atomic_fetch_add(&source->consecutive_failures, 1);
             if (source->options.max_consecutive_failures > 0 &&
@@ -1405,6 +1432,7 @@ static void *supervisor_main(void *argument)
                 (void)close(stats_fd);
             }
             stop_relay(source);
+            krtsp_record_session_end(&source->session);
             pthread_mutex_lock(&source->lock);
             source->child = -1;
             source->pipe_read = -1;
@@ -1457,6 +1485,8 @@ static void *supervisor_main(void *argument)
              */
             if ((source->roles & (unsigned)KRTSP_ROLE_RECORD) != 0u) {
                 long long mtime = segment_mtime_ns(source->segment_list);
+
+                krtsp_record_session_poll(&source->session);
                 long long segment_stall = source->options.segment_stall_ms;
                 long long seen;
 
@@ -1555,6 +1585,8 @@ static void *supervisor_main(void *argument)
         if (to_kill > 0) {
             terminate_child(to_kill);
         }
+        /* The child is gone, so nothing writes the last segment now. */
+        krtsp_record_session_end(&source->session);
         if (source->reader_started) {
             (void)pthread_join(source->reader, NULL);
             source->reader_started = false;
@@ -1685,6 +1717,9 @@ bool krtsp_source_start(
     }
 
     source = calloc(1u, sizeof(*source));
+    if (source != NULL) {
+        krtsp_record_session_init(&source->session);
+    }
     if (source == NULL) {
         return false;
     }

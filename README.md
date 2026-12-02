@@ -213,17 +213,55 @@ Two things about segment timing are worth knowing before they surprise you:
 - **`segment_seconds` is a lower bound, honoured at the next keyframe.** With
   `-c copy` there is nowhere else to cut, so a camera with a 4-second GOP turns a
   10-second request into ~12-second files.
-- **The pattern must resolve to a unique name per segment.** The default has
-  second resolution, which is ample at 10-second segments in real time — but a
-  process catching up faster than real time can produce two segments within one
-  second and silently overwrite the first.
+- **A segment's name is its identity, not its time.** The muxer truncates
+  whatever already has the name it opens, so a name must never repeat. A
+  wall-clock name repeats whenever two segments start in one second — a
+  process catching up faster than real time, a reconnect, a clock stepped back.
 
-A pattern containing `/` builds a date hierarchy, which needs the muxer to create
-directories. Not every ffmpeg can: **5.1 has `-strftime` but not
+So a source recording with the default pattern numbers its segments within a
+session. Each spawn of the ffmpeg child is one session, with a name no other
+session in the directory holds (`YYYYmmddTHHMMSSZ-xxxxxxxx`, UTC and a random
+tag, claimed by hard-linking its index into place, which fails rather than
+replaces a taken name):
+
+```
+20261202T101500Z-3fa2c901-000000.mkv
+20261202T101500Z-3fa2c901-000001.mkv
+.20261202T101500Z-3fa2c901.kseg        the session's index and lease
+```
+
+The index is append-only text, one line per event, each synced before the
+next: `open <n> <start-ns>` when the muxer opens segment *n* and
+`done <n> <start-ns> <end-ns>` once it is closed. That is where a segment's
+wall-clock start and end live; read them with `krtsp_segments_list()`, never
+from the name.
+
+The index file is also the session's lease: it is `flock()`ed for the life
+of the session and the lock is shared with the ffmpeg child, so it is held
+while either process lives. `krtsp_segment.finalized` follows from it. A
+session whose lock is free is over, so all its segments are closed. In a live
+session one muxer writes the segments in order and closes each before opening
+the next, so only the highest-numbered one can be open. Neither rule reads a
+clock, so a clock stepped back or two writers in one directory cannot make an
+open segment look finished. Delete with `krtsp_segments_remove()`, which
+refuses anything not finalized.
+
+A recorder that dies leaves its lease behind with it. The next session in the
+directory first runs `krtsp_segments_recover()`, which records the missing
+end times (from each file's last write) and drops indexes left with no
+segments. A torn last line in an index is ignored.
+
+Footage named by the old pattern, `%Y-%m-%d_%H.%M.%S.mkv`, is still listed,
+with its start read from the name in local time. Nothing records its writer,
+so it counts as finalized only after `KRTSP_SEGMENT_QUIET_SECONDS` without a
+write. A custom `record_pattern` opts out of sessions and is treated the same
+way; making its names unique is then the caller's job.
+
+A custom pattern containing `/` builds a date hierarchy, which needs the muxer
+to create directories. Not every ffmpeg can: **5.1 has `-strftime` but not
 `-strftime_mkdir`**, and the failure is silent until an hour rolls over and every
-segment starts failing. The default pattern is therefore flat, and
-`krtsp_ffmpeg_supports_segment_mkdir()` reports whether a hierarchical one is
-safe on the binary in use.
+segment starts failing. `krtsp_ffmpeg_supports_segment_mkdir()` reports whether
+a hierarchical one is safe on the binary in use.
 
 Health is tracked per role. A camera can deliver frames while its segmenter is
 stuck on a full disk, or write segments after the decode pipe has stopped, so

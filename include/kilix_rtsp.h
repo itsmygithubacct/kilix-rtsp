@@ -246,10 +246,12 @@ typedef struct krtsp_args_request {
      * truncated by a power cut, which mp4 does not.  Hence the .mkv
      * default.
      *
-     * NULL pattern means "%Y-%m-%d_%H.%M.%S.mkv" - flat, because that
+     * NULL pattern means numbered segments of record_session when that
+     * is set (always, from krtsp_source: see krtsp_segments_list), and
+     * otherwise "%Y-%m-%d_%H.%M.%S.mkv".  Both are flat, because that
      * works on every ffmpeg.  A pattern containing '/' builds a date
-     * hierarchy instead, which is nicer to prune and to browse, but needs
-     * the muxer to create directories: see segment_mkdir.
+     * hierarchy instead, but needs the muxer to create directories: see
+     * segment_mkdir.  A pattern of the caller's own is never indexed.
      *
      * segment_seconds <= 0 means 10.
      */
@@ -280,6 +282,15 @@ typedef struct krtsp_args_request {
      * recent few entries; it is a liveness signal, not an index.
      */
     const char *segment_list;
+
+    /*
+     * The recording session (see krtsp_segments_list) that names this
+     * run's segments <record_session>-%06d.mkv, numbered instead of
+     * stamped so no two can share a name.  Used with the default pattern
+     * only; NULL keeps the wall-clock pattern, which the caller must then
+     * keep from colliding.  krtsp_source always sets it.
+     */
+    const char *record_session;
 
     /*
      * Private input manifest path, including /dev/stdin for anonymous input.
@@ -965,21 +976,71 @@ void krtsp_buffer_format_bytes(uint64_t bytes, char *out, size_t capacity);
 
 #define KRTSP_SEGMENT_NAME_MAX 96
 
-/* One recorded segment, named by the strftime pattern the recorder uses. */
+/*
+ * Recorded segments and their index.
+ *
+ * A source recording with the default pattern writes each run of its
+ * ffmpeg child as a session: <session>-000000.mkv, <session>-000001.mkv
+ * and so on, where <session> is YYYYmmddTHHMMSSZ-xxxxxxxx (UTC, then a
+ * random tag) and no two sessions in a directory share it.  Beside them
+ * sits .<session>.kseg, an append-only index giving each segment's
+ * wall-clock start and end and serving as the session's lease.  Names
+ * are identities, not times: read the time from here, never from a name.
+ *
+ * A segment is finalized once its writer has closed it for good.  Only
+ * finalized segments may be deleted; the one being written never is,
+ * whatever the clock says and however many writers share the directory.
+ *
+ * Files named by the old pattern (%Y-%m-%d_%H.%M.%S.mkv) are still
+ * listed, with their start from the name in local time.  Nothing records
+ * their writer, so they count as finalized only after
+ * KRTSP_SEGMENT_QUIET_SECONDS with no write.  A custom record_pattern
+ * writes such unindexed files too.
+ */
+#define KRTSP_SESSION_ID_LENGTH 25
+#define KRTSP_SEGMENT_QUIET_SECONDS 600
+
 typedef struct krtsp_segment {
     char name[KRTSP_SEGMENT_NAME_MAX];
-    time_t start;
+    time_t start;         /* start_ns, in whole seconds */
     uint64_t bytes;
+    int64_t start_ns;     /* wall clock at the first packet, ns */
+    int64_t end_ns;       /* at the last; for an active one, its last write */
+    bool finalized;       /* closed by its writer: deletable */
+    bool legacy;          /* named by the pre-session wall-clock pattern */
 } krtsp_segment;
 
 /*
- * The segments in `dir`, oldest first.  Anything not named like a segment
- * is ignored - the recorder's own bookkeeping lives beside them - and the
- * newest entry may still be being written.  Returns how many were stored,
- * at most `capacity`; when there are more the newest are kept.
+ * The segments in `dir`, oldest start first.  Anything not named like a
+ * segment is ignored - the recorder's own bookkeeping lives beside them -
+ * and an entry may still be being written (see `finalized`).  Returns
+ * how many were stored, at most `capacity`; when there are more the
+ * newest are kept.
  */
 size_t krtsp_segments_scan(const char *dir, krtsp_segment *out,
                            size_t capacity);
+
+/*
+ * Every segment in `dir`, oldest start first, in an array the caller
+ * frees.  A directory that does not exist has none.  NULL, with *count
+ * SIZE_MAX, when the directory cannot be read.
+ */
+krtsp_segment *krtsp_segments_list(const char *dir, size_t *count);
+
+/*
+ * Delete one finalized segment, and its session's index once the last of
+ * the session's segments is gone and its writer has finished.  Refuses
+ * (EINVAL) a segment not finalized.
+ */
+bool krtsp_segments_remove(const char *dir, const krtsp_segment *segment);
+
+/*
+ * Record, durably, the times of segments whose writer died before it
+ * could, and drop indexes of finished sessions with nothing left.  A
+ * recorder does this before each new session; returns how many segments
+ * it closed.
+ */
+size_t krtsp_segments_recover(const char *dir);
 
 /*
  * Delete the oldest segments until the plan holds: total bytes within

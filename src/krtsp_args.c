@@ -70,6 +70,7 @@ void krtsp_args_request_init(krtsp_args_request *request)
     request->record_audio = false;
     request->segment_mkdir = false;
     request->segment_list = NULL;
+    request->record_session = NULL;
     request->input_file = NULL;
     request->frame_timestamps = NULL;
     request->tls = NULL;
@@ -453,10 +454,16 @@ size_t krtsp_build_argv(
      * to do it.  Copying costs neither.
      */
     if ((roles & (unsigned)KRTSP_ROLE_RECORD) != 0u) {
-        const char *pattern = request->record_pattern != NULL &&
-                                      request->record_pattern[0] != '\0'
-                                  ? request->record_pattern
-                                  : "%Y-%m-%d_%H.%M.%S.mkv";
+        const bool custom = request->record_pattern != NULL &&
+                            request->record_pattern[0] != '\0';
+        /* Numbered within a session rather than stamped with the clock:
+         * the muxer truncates whatever already has the name it opens, and
+         * a clock name repeats on a fast rotation, a reconnect or a clock
+         * stepped back.  The times live in the session's index. */
+        const bool numbered = !custom && request->record_session != NULL &&
+                              request->record_session[0] != '\0';
+        const char *pattern = custom ? request->record_pattern
+                                     : "%Y-%m-%d_%H.%M.%S.mkv";
         int seconds = request->segment_seconds > 0
                           ? request->segment_seconds
                           : 10;
@@ -489,8 +496,10 @@ size_t krtsp_build_argv(
         push_arg(&writer, "make_zero");
         push_arg(&writer, "-reset_timestamps");
         push_arg(&writer, "1");
-        push_arg(&writer, "-strftime");
-        push_arg(&writer, "1");
+        if (!numbered) {
+            push_arg(&writer, "-strftime");
+            push_arg(&writer, "1");
+        }
         if (request->segment_list != NULL &&
             request->segment_list[0] != '\0') {
             /* Bounded and rewritten in place: a supervisor stats this one
@@ -506,11 +515,36 @@ size_t krtsp_build_argv(
         /* Only when the binary has it.  A hierarchical pattern needs the
          * muxer to create directories, and passing the flag to an ffmpeg
          * without it is an unrecognised-option failure at spawn. */
-        if (request->segment_mkdir) {
+        if (request->segment_mkdir && !numbered) {
             push_arg(&writer, "-strftime_mkdir");
             push_arg(&writer, "1");
         }
-        push_format(&writer, "%s/%s", request->record_dir, pattern);
+        if (numbered) {
+            /* The muxer expands %d itself, so a '%' of the directory's
+             * own must reach it doubled. */
+            char escaped[KRTSP_ARGV_STORAGE_MAX / 2];
+            size_t used = 0u;
+
+            for (const char *c = request->record_dir; *c != '\0'; c++) {
+                if (used + 3u > sizeof(escaped)) {
+                    writer.failed = true;
+                    break;
+                }
+                if (*c == '%') {
+                    escaped[used++] = '%';
+                }
+                escaped[used++] = *c;
+            }
+            escaped[used] = '\0';
+            if (strchr(request->record_session, '/') != NULL ||
+                strchr(request->record_session, '%') != NULL) {
+                writer.failed = true;
+            }
+            push_format(&writer, "%s/%s-%%06d.mkv", escaped,
+                        request->record_session);
+        } else {
+            push_format(&writer, "%s/%s", request->record_dir, pattern);
+        }
     }
 
     if (writer.failed) {

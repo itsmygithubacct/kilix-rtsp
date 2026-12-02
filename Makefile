@@ -70,6 +70,7 @@ OBJECTS := \
 	$(BUILD_DIR)/krtsp_config.o \
 	$(BUILD_DIR)/krtsp_mosaic.o \
 	$(BUILD_DIR)/krtsp_buffer.o \
+	$(BUILD_DIR)/krtsp_record.o \
 	$(BUILD_DIR)/krtsp_history.o \
 	$(BUILD_DIR)/krtsp_detect.o \
 	$(BUILD_DIR)/krtsp_tls.o
@@ -86,6 +87,7 @@ TESTS := \
 	$(BUILD_DIR)/test-mosaic \
 	$(BUILD_DIR)/test-compose \
 	$(BUILD_DIR)/test-buffer \
+	$(BUILD_DIR)/test-record \
 	$(BUILD_DIR)/test-history \
 	$(BUILD_DIR)/test-detect \
 	$(BUILD_DIR)/test-attach \

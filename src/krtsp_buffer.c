@@ -6,8 +6,6 @@
  * take from a machine are testable without a camera.
  */
 
-/* strptime() is XSI, not POSIX.1-2008 base: the segment names are parsed
- * with the same format the recorder wrote them with. */
 #define _XOPEN_SOURCE 700
 
 #include "kilix_rtsp.h"
@@ -38,9 +36,6 @@
 /* Below this there is no point starting: a couple of segments at most. */
 #define USEFUL_MINIMUM (64u * MIB)
 #define RESERVE_FLOOR (2u * GIB)
-
-/* The recorder's default pattern; see krtsp_args.c. */
-#define SEGMENT_FORMAT "%Y-%m-%d_%H.%M.%S.mkv"
 
 /* ------------------------------ parsing --------------------------------- */
 
@@ -224,32 +219,13 @@ void krtsp_buffer_format_bytes(uint64_t bytes, char *out, size_t capacity)
 
 /* ------------------------------ segments -------------------------------- */
 
-static bool segment_start(const char *name, time_t *start)
+/* A file the recorder wrote: a segment of either naming. */
+static bool segment_named(const char *name)
 {
-    struct tm parts;
-    const char *rest;
+    time_t ignored;
 
-    (void)memset(&parts, 0, sizeof(parts));
-    rest = strptime(name, SEGMENT_FORMAT, &parts);
-    if (rest == NULL || *rest != '\0') {
-        return false;
-    }
-    /* The recorder wrote local time; let the C library decide whether
-     * daylight saving applied then. */
-    parts.tm_isdst = -1;
-    *start = mktime(&parts);
-    return *start != (time_t)-1;
-}
-
-static int compare_segments(const void *left, const void *right)
-{
-    const krtsp_segment *a = left;
-    const krtsp_segment *b = right;
-
-    if (a->start != b->start) {
-        return a->start < b->start ? -1 : 1;
-    }
-    return strcmp(a->name, b->name);
+    return krtsp_segment_name_parse(name, NULL, 0u, NULL) ||
+           krtsp_segment_legacy_start(name, &ignored);
 }
 
 /* The whole set, unbounded, so pruning can see every file. */
@@ -276,58 +252,14 @@ static DIR *open_segments(const char *path)
     return result;
 }
 
+/* Every segment, with its times and state from the session index. */
 static krtsp_segment *scan_all(DIR *handle, size_t *count)
 {
-    struct dirent *entry;
-    krtsp_segment *found = NULL;
-    size_t used = 0u;
-    size_t room = 0u;
-
     *count = SIZE_MAX;
     if (handle == NULL) {
         return NULL;
     }
-    for (;;) {
-        errno = 0;
-        entry = readdir(handle);
-        if (!entry) {
-            if (errno) { free(found); return NULL; }
-            break;
-        }
-        krtsp_segment segment;
-        struct stat info;
-        time_t start;
-
-        if (strlen(entry->d_name) >= sizeof(segment.name) ||
-            !segment_start(entry->d_name, &start)) {
-            continue;
-        }
-        if (fstatat(dirfd(handle), entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0 ||
-            !S_ISREG(info.st_mode)) {
-            continue;
-        }
-        (void)snprintf(segment.name, sizeof(segment.name), "%s",
-                       entry->d_name);
-        segment.start = start;
-        segment.bytes = (uint64_t)info.st_size;
-        if (used == room) {
-            size_t bigger = room == 0u ? 64u : room * 2u;
-            krtsp_segment *grown = realloc(found, bigger * sizeof(*found));
-
-            if (grown == NULL) {
-                free(found);
-                return NULL;
-            }
-            found = grown;
-            room = bigger;
-        }
-        found[used++] = segment;
-    }
-    if (used > 1u) {
-        qsort(found, used, sizeof(*found), compare_segments);
-    }
-    *count = used;
-    return found;
+    return krtsp_segments_list_dir(handle, count);
 }
 
 size_t krtsp_segments_scan(const char *dir, krtsp_segment *out,
@@ -508,9 +440,9 @@ static bool remove_buffer_at(int parent, const char *leaf)
     struct dirent *entry;
     while ((entry = readdir(handle)) != NULL) {
         struct stat st;
-        time_t start;
-        if ((segment_start(entry->d_name, &start) || !strcmp(entry->d_name, ".segments") ||
-             !strcmp(entry->d_name, ".segments.tmp")) &&
+        if ((segment_named(entry->d_name) || !strcmp(entry->d_name, ".segments") ||
+             !strcmp(entry->d_name, ".segments.tmp") ||
+             krtsp_segment_file_is_bookkeeping(entry->d_name)) &&
             fstatat(child, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode))
             (void)unlinkat(child, entry->d_name, 0);
     }
