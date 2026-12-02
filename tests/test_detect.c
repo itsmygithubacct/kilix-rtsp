@@ -299,6 +299,26 @@ static bool test_a_frame_goes_through_the_pipe_and_back(void)
     return true;
 }
 
+static bool test_bound_shutdown(void)
+{
+    const char *argv[] = {fake(), NULL};
+    krtsp_detector *d = NULL;
+    uint8_t pixel[4] = {0};
+    struct timespec start, end;
+    CHECK(!setenv("FAKE_DETECTOR_MODE", "defer", 1));
+    CHECK(krtsp_detector_start(&d, argv));
+    CHECK(krtsp_detector_submit(d, pixel, 1, 1));
+    usleep(300000);
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    krtsp_detector_stop(d);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    unsetenv("FAKE_DETECTOR_MODE");
+    double elapsed = (double)(end.tv_sec - start.tv_sec) +
+                     (double)(end.tv_nsec - start.tv_nsec) / 1e9;
+    CHECK(elapsed < 2.5);
+    return true;
+}
+
 static bool test_a_busy_worker_refuses_a_second_frame(void)
 {
     const char *argv[] = {fake(), NULL};
@@ -380,6 +400,7 @@ int
 main(void)
 {
     static const test_case tests[] = {
+        {"bounded shutdown", test_bound_shutdown},
         {"class names", test_class_names},
         {"fit letterboxes and centres", test_fit_letterboxes_and_centres},
         {"square keeps channels and padding",

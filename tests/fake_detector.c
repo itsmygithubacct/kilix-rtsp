@@ -11,6 +11,7 @@
  *   FAKE_DETECTOR_MODE=exit    exit after the first request, unanswered
  *   FAKE_DETECTOR_MODE=garbage reply with a NaN row and an inverted box
  */
+#include <signal.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,11 @@ int main(int argc, char **argv)
     }
     if (width <= 0 || height <= 0) {
         return 2;
+    }
+    if (mode && strcmp(mode, "defer") == 0) {
+        signal(SIGTERM, SIG_IGN);
+        sleep(5);
+        return 0;
     }
     size = (size_t)width * (size_t)height * 4u;
     square = malloc(size);
