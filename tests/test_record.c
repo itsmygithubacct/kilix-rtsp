@@ -439,6 +439,51 @@ static bool test_old_format_files_are_still_found(void)
     return true;
 }
 
+/*
+ * Pruning deletes only what its writer has finished, whatever the plan,
+ * the clock or the neighbours say: here a clock stepped back an hour, a
+ * second writer in the same directory, a plan that wants everything gone
+ * and nothing held back as the live edge.
+ */
+static bool test_prune_spares_every_live_segment(void)
+{
+    const int64_t t = 1767323045LL * SECOND;
+    krtsp_record_session done, before, after;
+    krtsp_buffer_plan plan = {true, 0u, 1u, 0u, false};
+    size_t count = 0u;
+    krtsp_segment *all;
+
+    CHECK(make_scratch());
+    CHECK(krtsp_record_session_begin_at(&done, scratch, t - 7200 * SECOND));
+    CHECK(put_segment(&done, 0, 10u, 0));
+    krtsp_record_session_poll_at(&done, t - 7200 * SECOND);
+    krtsp_record_session_end_at(&done, t - 7100 * SECOND);
+    CHECK(krtsp_record_session_begin_at(&before, scratch, t));
+    CHECK(put_segment(&before, 0, 10u, 0));
+    CHECK(put_segment(&before, 1, 10u, 0));
+    krtsp_record_session_poll_at(&before, t + 60 * SECOND);
+    CHECK(krtsp_record_session_begin_at(&after, scratch, t - 3600 * SECOND));
+    CHECK(put_segment(&after, 0, 10u, 0));
+    krtsp_record_session_poll_at(&after, t - 3600 * SECOND);
+
+    CHECK(krtsp_segments_prune(scratch, &plan, (time_t)(t / SECOND) + 86400, 0u) == 2u);
+    all = krtsp_segments_list(scratch, &count);
+    CHECK(all != NULL && count == 2u);
+    CHECK(find(all, count, &before, 1) != NULL && find(all, count, &after, 0) != NULL);
+    free(all);
+    /* The finished session went entirely, index and all. */
+    char index[128];
+    (void)snprintf(index, sizeof(index), "%s/.%s.kseg", scratch, done.id);
+    CHECK(access(index, F_OK) != 0);
+
+    krtsp_record_session_end_at(&before, t + 120 * SECOND);
+    krtsp_record_session_end_at(&after, t - 3500 * SECOND);
+    CHECK(krtsp_segments_prune(scratch, &plan, (time_t)(t / SECOND) + 86400, 0u) == 2u);
+    CHECK(count_files() == 0u);
+    clear_scratch();
+    return true;
+}
+
 /* --------------------------- a real segmenter ---------------------------- */
 
 static long packets(const char *path)
@@ -555,6 +600,8 @@ int main(void)
         {"crash recovery", test_crash_recovery},
         {"old-format files are still found",
          test_old_format_files_are_still_found},
+        {"prune spares every live segment",
+         test_prune_spares_every_live_segment},
         {"fast rotation and restart keep every packet",
          test_fast_rotation_and_restart_keep_every_packet},
     };

@@ -2,6 +2,8 @@
 #include "kilix_rtsp.h"
 
 #include <dirent.h>
+#include <fcntl.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -201,7 +203,24 @@ static bool put(const char *name, size_t bytes)
     if (bytes > 0u && fseek(file, (long)bytes - 1, SEEK_SET) == 0) {
         (void)fputc(0, file);
     }
-    return fclose(file) == 0;
+    if (fclose(file) != 0) {
+        return false;
+    }
+    /* Finished footage of the old naming: nothing has written it for a
+     * while, which is the only thing that says so without an index. */
+    struct timespec quiet[2] = {
+        {time(NULL) - 2 * KRTSP_SEGMENT_QUIET_SECONDS, 0},
+        {time(NULL) - 2 * KRTSP_SEGMENT_QUIET_SECONDS, 0}};
+    return utimensat(AT_FDCWD, path, quiet, 0) == 0;
+}
+
+/* One still being written. */
+static bool put_fresh(const char *name, size_t bytes)
+{
+    char path[640];
+
+    (void)snprintf(path, sizeof(path), "%s/%s", scratch, name);
+    return put(name, bytes) && utimensat(AT_FDCWD, path, NULL, 0) == 0;
 }
 
 static bool exists(const char *name)
@@ -278,6 +297,13 @@ static bool test_prune_by_bytes_keeps_the_live_edge(void)
     plan.max_bytes = 1u;
     CHECK(krtsp_segments_prune(scratch, &plan, 0, 2u) == 0u);
     CHECK(krtsp_segments_scan(scratch, found, 8u) == 2u);
+
+    /* Nor is anything deleted that may still be being written, live edge
+     * or not: an old-style file written a moment ago. */
+    CHECK(put_fresh("2026-09-25_09.59.50.mkv", 100u));
+    CHECK(krtsp_segments_prune(scratch, &plan, 0, 0u) == 2u);
+    CHECK(exists("2026-09-25_09.59.50.mkv"));
+    CHECK(krtsp_segments_scan(scratch, found, 8u) == 1u);
 
     /* And a disabled plan deletes nothing at all. */
     plan.enabled = false;

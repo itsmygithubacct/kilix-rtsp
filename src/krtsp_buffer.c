@@ -318,8 +318,11 @@ krtsp_segment *krtsp_refresh_segments(const char *dir, const krtsp_buffer_plan *
         bool too_old = plan->max_seconds != 0u && now > all[index].start &&
                        (uint64_t)(now - all[index].start) > plan->max_seconds;
 
+        /* Only what its writer has finished: the index, not the order of
+         * names or times, says which segment is still being written. */
         if (count - index > keep_newest && (too_big || too_old) &&
-            unlinkat(dirfd(handle), all[index].name, 0) == 0) {
+            all[index].finalized &&
+            krtsp_segments_remove_fd(dirfd(handle), &all[index])) {
             total -= all[index].bytes;
             ++*removed;
         } else {

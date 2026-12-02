@@ -1045,9 +1045,10 @@ size_t krtsp_segments_recover(const char *dir);
 /*
  * Delete the oldest segments until the plan holds: total bytes within
  * max_bytes and, when set, nothing older than max_seconds before `now`.
- * The newest `keep_newest` segments are never deleted, whatever they weigh:
- * the one being written and the one before it are the live edge.  Returns
- * how many were removed.
+ * Only finalized segments are deleted, so the one being written survives
+ * any plan, clock or neighbouring writer; and the newest `keep_newest` are
+ * never deleted, whatever they weigh, as the edge a viewer is watching.
+ * Returns how many were removed.
  */
 size_t krtsp_segments_prune(
     const char *dir, const krtsp_buffer_plan *plan, time_t now,
