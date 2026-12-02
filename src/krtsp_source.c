@@ -1061,8 +1061,10 @@ static void *supervisor_main(void *argument)
          * would then read a frame's worth of some unrelated file.
          */
         pthread_mutex_lock(&source->lock);
+        /* Keep draining raw frames while ffmpeg flushes its other output.
+         * Leaving a full stdout pipe here can prevent the segment trailer
+         * from being written before the termination timeout. */
         int fd_to_close = source->pipe_read;
-        source->pipe_read = -1;
         pid_t to_kill = source->child;
         source->child = -1;
         pthread_mutex_unlock(&source->lock);
@@ -1074,6 +1076,9 @@ static void *supervisor_main(void *argument)
             (void)pthread_join(source->reader, NULL);
             source->reader_started = false;
         }
+        pthread_mutex_lock(&source->lock);
+        source->pipe_read = -1;
+        pthread_mutex_unlock(&source->lock);
         if (fd_to_close >= 0) {
             (void)close(fd_to_close);
         }
@@ -1312,12 +1317,8 @@ void krtsp_source_stop(krtsp_source *source)
     pthread_mutex_lock(&source->lock);
     source->stopping = true;
     pthread_cond_broadcast(&source->wakeup);
-    /* Kill the child from here too: the supervisor may be inside its
-     * one-second wait, and the reader is blocked on a pipe that only the
-     * child's death will close. */
-    if (source->child > 0) {
-        (void)kill(source->child, SIGTERM);
-    }
+    /* The awakened supervisor owns child termination and reap. Sending
+     * another signal here can interrupt ffmpeg while it flushes. */
     pthread_mutex_unlock(&source->lock);
 
     if (source->supervisor_started) {
