@@ -54,7 +54,7 @@
 #include <unistd.h>
 
 #define RING_MAGIC 0x4b525450u   /* 'KRTP' */
-#define RING_VERSION 3u
+#define RING_VERSION 4u
 #define RING_MAX_SLOTS 32
 #define RING_MAX_READERS (RING_MAX_SLOTS - 2)
 #define RING_ALIGN 64u
@@ -353,6 +353,7 @@ bool krtsp_frame_init(krtsp_frame **out, int width, int height)
     frame->map_size = map_size;
     frame->shared = false;
     frame->owns = true;
+    frame->reader = -1;
     frame->held = -1;
     frame->lease = -1;
     frame->owner_fd = -1;
@@ -469,6 +470,29 @@ static int create_locked_shm(const char *name)
     return -1;
 }
 
+/* Replacement locks must survive replacement of the target inode. Use one
+ * empty lock object per uid, independent of ring names and state paths. */
+static int create_serialized_shm(const char *name)
+{
+    char guard_name[80];
+    struct stat info;
+    snprintf(guard_name, sizeof(guard_name), "/krtsp-create-lock-%lu",
+             (unsigned long)geteuid());
+    int guard = shm_open(guard_name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (guard < 0) return -1;
+    int result = -1;
+    if (fstat(guard, &info) == 0 && info.st_uid == geteuid() &&
+        fchmod(guard, 0600) == 0) {
+        int rc;
+        do { rc = flock(guard, LOCK_EX); } while (rc < 0 && errno == EINTR);
+        if (rc == 0) result = create_locked_shm(name);
+    }
+    int saved = errno;
+    close(guard);
+    errno = saved;
+    return result;
+}
+
 bool krtsp_frame_init_shared(krtsp_frame **out, const char *name, int width,
                              int height, int max_readers)
 {
@@ -501,7 +525,7 @@ bool krtsp_frame_init_shared(krtsp_frame **out, const char *name, int width,
         return false;
     }
 
-    fd = create_locked_shm(frame->name);
+    fd = create_serialized_shm(frame->name);
     if (fd < 0) {
         free(frame);
         return false;
@@ -532,6 +556,7 @@ bool krtsp_frame_init_shared(krtsp_frame **out, const char *name, int width,
     frame->map_size = map_size;
     frame->shared = true;
     frame->owns = true;
+    frame->reader = -1;
     frame->held = -1;
     frame->lease = -1;
     frame->owner_fd = fd;
@@ -652,7 +677,7 @@ bool krtsp_frame_attach(krtsp_frame **out, const char *name)
             /* Claimed here, while the header is already locked and
              * already known good. */
             frame->reader = -1;
-            for (int i = 0; i < frame->header->slots - 2; i++) {
+            for (int i = 0; i < RING_MAX_READERS; i++) {
                 if (frame->header->reader_pid[i] > 0 &&
                     !pid_is_alive(frame->header->reader_pid[i])) {
                     frame->header->reader_pid[i] = 0;
@@ -664,7 +689,7 @@ bool krtsp_frame_attach(krtsp_frame **out, const char *name)
             }
         }
         ring_unlock(frame->header);
-        if (!valid) {
+        if (!valid || frame->reader < 0) {
             (void)munmap(mapping, map_size);
             free(frame);
             return false;
@@ -697,7 +722,7 @@ void krtsp_frame_free(krtsp_frame *frame)
     krtsp_frame_release(frame);
     if (frame->shared && frame->reader >= 0 && frame->header != NULL) {
         if (ring_lock(frame->header)) {
-            if (frame->reader < frame->header->slots - 2 &&
+            if (frame->reader < RING_MAX_READERS &&
                 frame->header->reader_pid[frame->reader] ==
                     (int64_t)getpid()) {
                 frame->header->reader_pid[frame->reader] = 0;
@@ -707,7 +732,7 @@ void krtsp_frame_free(krtsp_frame *frame)
         frame->reader = -1;
     }
     if (frame->shared) {
-        if (frame->owns) {
+        if (frame->owns && frame->header->owner_pid == (int64_t)getpid()) {
             /* Unlink while the lifetime lock is still held.  Existing
              * mappings remain valid, but nobody can attach to stale state
              * and a successor can create a fresh object immediately. */
@@ -735,7 +760,7 @@ size_t krtsp_frame_readers(const krtsp_frame *frame)
     if (!ring_lock(mutable_frame->header)) {
         return 0u;
     }
-    for (int i = 0; i < frame->header->slots - 2; i++) {
+    for (int i = 0; i < RING_MAX_READERS; i++) {
         const int64_t pid = frame->header->reader_pid[i];
 
         if (pid <= 0) {

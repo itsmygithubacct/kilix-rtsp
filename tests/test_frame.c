@@ -327,6 +327,46 @@ test_shared_ring_round_trip(void)
     return true;
 }
 
+typedef struct contender {
+    const char *name;
+    pthread_barrier_t *barrier;
+    krtsp_frame *frame;
+} contender;
+
+static void *create_concurrently(void *opaque)
+{
+    contender *c = opaque;
+    pthread_barrier_wait(c->barrier);
+    (void)krtsp_frame_init_shared(&c->frame, c->name, W, H, 1);
+    return NULL;
+}
+
+static bool test_concurrent_names_and_attachments(void)
+{
+    char name[64];
+    pthread_barrier_t barrier;
+    pthread_t threads[2];
+    ring_name(name, sizeof(name), "compete");
+    contender c[2] = {{name, &barrier, NULL}, {name, &barrier, NULL}};
+    CHECK(pthread_barrier_init(&barrier, NULL, 2) == 0);
+    for (int i = 0; i < 2; i++) CHECK(!pthread_create(&threads[i], NULL, create_concurrently, &c[i]));
+    for (int i = 0; i < 2; i++) CHECK(!pthread_join(threads[i], NULL));
+    pthread_barrier_destroy(&barrier);
+    CHECK((c[0].frame != NULL) + (c[1].frame != NULL) == 1);
+    krtsp_frame *producer = c[0].frame ? c[0].frame : c[1].frame;
+    krtsp_frame *readers[31] = {NULL};
+    bool counted = true;
+    for (int i = 0; i < 30; i++) {
+        if (!krtsp_frame_attach(&readers[i], name) ||
+            krtsp_frame_readers(producer) != (size_t)(i + 1)) counted = false;
+    }
+    bool overflow = krtsp_frame_attach(&readers[30], name);
+    for (int i = 0; i <= 30; i++) krtsp_frame_free(readers[i]);
+    krtsp_frame_free(producer);
+    CHECK(counted && !overflow);
+    return true;
+}
+
 static bool
 test_live_producer_name_is_not_replaced(void)
 {
@@ -770,6 +810,7 @@ int
 main(void)
 {
     static const test_case tests[] = {
+        {"concurrent creation and attachments", test_concurrent_names_and_attachments},
         {"lifecycle", test_lifecycle},
         {"newest wins", test_newest_wins},
         {"publish during borrow", test_publish_during_borrow},

@@ -167,7 +167,9 @@ newest frame, and one per reader currently holding a borrow — and a borrow tha
 would leave the producer nowhere to write is refused rather than overwriting a
 slot somebody is reading. `max_readers` counts *simultaneous borrows*, not
 attached processes; readers that borrow and release promptly share far fewer
-slots than their number.
+slots than their number. Each ring registers up to 30 attached handles;
+additional attach requests fail until a handle disconnects. Protocol version 4
+requires restarting the producer and its viewers with matching libraries.
 
 A producer holds a lifetime lock. Creating the same name while that producer is
 alive fails instead of unlinking a live feed; after a crash, a successor can
