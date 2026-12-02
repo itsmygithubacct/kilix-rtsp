@@ -87,4 +87,16 @@ if [ "$actual" -ne 1 ] || ! grep -q 'did not describe' "$scratch/stderr"; then
     exit 1
 fi
 
+(umask 077 && printf '%s\n' '[camera "cam1"]' 'main = rtsp://example.invalid/live?ticket=opaque-marker' >"$scratch/streams")
+for action in list probe; do
+    set -- "$action" --config "$scratch/streams"
+    if [ "$action" = probe ]; then set -- "$@" cam1; fi
+    FAKE_FFPROBE_MODE=valid KILIX_RTSP_FFPROBE=$fake "$binary" "$@" >"$scratch/query" 2>&1
+    grep -q 'example.invalid' "$scratch/query"
+    if grep -q 'opaque-marker' "$scratch/query"; then
+        echo "query marker in $action diagnostics" >&2
+        exit 1
+    fi
+done
+
 printf 'ok cli validation and probe\n'

@@ -555,6 +555,7 @@ bool krtsp_url_redact(const char *url, char *out, size_t capacity)
     const char *at;
     size_t prefix;
     size_t needed;
+    const char *end;
 
     if (out == NULL || capacity == 0u) {
         return false;
@@ -563,13 +564,15 @@ bool krtsp_url_redact(const char *url, char *out, size_t capacity)
     if (url == NULL) {
         return false;
     }
+    end = strstr(url, "://");
+    end = end != NULL ? end + strcspn(end, "?#") : url + strlen(url);
     if (!find_userinfo(url, &colon, &at)) {
-        /* No userinfo: nothing to hide. */
-        needed = strlen(url);
+        needed = (size_t)(end - url);
         if (needed + 1u > capacity) {
             return false;
         }
-        memcpy(out, url, needed + 1u);
+        memcpy(out, url, needed);
+        out[needed] = '\0';
         return true;
     }
 
@@ -580,7 +583,7 @@ bool krtsp_url_redact(const char *url, char *out, size_t capacity)
         : (size_t)(at - url);
 
     needed = prefix + (colon != NULL ? sizeof(mask) - 1u : 0u) +
-             strlen(at) + 1u;
+             (size_t)(end - at) + 1u;
     if (needed > capacity) {
         return false;
     }
@@ -589,7 +592,8 @@ bool krtsp_url_redact(const char *url, char *out, size_t capacity)
         memcpy(out + prefix, mask, sizeof(mask) - 1u);
         prefix += sizeof(mask) - 1u;
     }
-    memcpy(out + prefix, at, strlen(at) + 1u);
+    memcpy(out + prefix, at, (size_t)(end - at));
+    out[needed - 1u] = '\0';
     return true;
 }
 
