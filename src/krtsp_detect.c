@@ -329,10 +329,19 @@ static void fail(krtsp_detector *detector, const char *why)
     (void)pthread_mutex_unlock(&detector->lock);
 }
 
-static bool write_all(int fd, const uint8_t *bytes, size_t size)
+static bool write_all(krtsp_detector *detector, const uint8_t *bytes, size_t size)
 {
     while (size > 0u) {
-        ssize_t written = write(fd, bytes, size);
+        ssize_t written = write(detector->to_child, bytes, size);
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd ready = {detector->to_child, POLLOUT, 0};
+            pthread_mutex_lock(&detector->lock);
+            bool stopping = detector->stop;
+            pthread_mutex_unlock(&detector->lock);
+            if (stopping) return false;
+            if (poll(&ready, 1, SLICE_MS) < 0 && errno != EINTR) return false;
+            continue;
+        }
 
         if (written < 0) {
             if (errno == EINTR) {
@@ -431,7 +440,7 @@ static void *worker(void *argument)
 
         krtsp_detect_square(detector->frame, width, height, KRTSP_DETECT_SIZE,
                             detector->square);
-        if (!write_all(detector->to_child, detector->square,
+        if (!write_all(detector, detector->square,
                        sizeof(detector->square))) {
             fail(detector, "cannot write to the detector");
             return NULL;
@@ -522,7 +531,8 @@ bool krtsp_detector_start(krtsp_detector **detector, const char *const *argv)
     (void)pthread_mutex_init(&made->lock, NULL);
     (void)pthread_cond_init(&made->wake, NULL);
 
-    if (!make_pipe(in_pipe) || !make_pipe(out_pipe) ||
+    if (!make_pipe(in_pipe) || fcntl(in_pipe[1], F_SETFL, O_NONBLOCK) < 0 ||
+        !make_pipe(out_pipe) ||
         posix_spawn_file_actions_init(&actions) != 0) {
         close_fd(&in_pipe[0]);
         close_fd(&in_pipe[1]);
@@ -588,14 +598,10 @@ void krtsp_detector_stop(krtsp_detector *detector)
     if (detector->pid > 0) {
         (void)kill(detector->pid, SIGTERM);
     }
-    if (detector->thread_started) {
-        (void)pthread_join(detector->thread, NULL);
-    }
-    close_fd(&detector->to_child);
-    close_fd(&detector->from_child);
     if (detector->pid > 0) {
         for (int wait = 0; wait < 20; ++wait) {
-            if (waitpid(detector->pid, &status, WNOHANG) != 0) {
+            pid_t waited = waitpid(detector->pid, &status, WNOHANG);
+            if (waited == detector->pid || (waited < 0 && errno == ECHILD)) {
                 detector->pid = 0;
                 break;
             }
@@ -607,9 +613,14 @@ void krtsp_detector_stop(krtsp_detector *detector)
         }
         if (detector->pid > 0) {
             (void)kill(detector->pid, SIGKILL);
-            (void)waitpid(detector->pid, &status, 0);
+            while (waitpid(detector->pid, &status, 0) < 0 && errno == EINTR) {}
         }
     }
+    if (detector->thread_started) {
+        (void)pthread_join(detector->thread, NULL);
+    }
+    close_fd(&detector->to_child);
+    close_fd(&detector->from_child);
     (void)pthread_mutex_destroy(&detector->lock);
     (void)pthread_cond_destroy(&detector->wake);
     free(detector->frame);
