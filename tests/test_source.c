@@ -874,6 +874,30 @@ static bool test_writer_lifetime(void)
     return true;
 }
 
+static bool test_active_log_rotation(void)
+{
+    char dir[256], path[512], rotated[516];
+    struct stat active, old;
+    krtsp_source_options opt;
+    krtsp_source *source;
+    CHECK(make_record_dir(dir, sizeof(dir), "rotate"));
+    snprintf(path, sizeof(path), "%s/current", dir);
+    snprintf(rotated, sizeof(rotated), "%s.1", path);
+    configure_fake("noisy", -1, 100);
+    base_options(&opt);
+    opt.log_path = path;
+    opt.grace_ms = 30000;
+    CHECK(krtsp_source_start(&source, "fixture", &opt));
+    CHECK(wait_for_frames(source, 1, 15000));
+    for (int i = 0; i < 100 && stat(rotated, &old) != 0; i++) sleep_ms(10);
+    bool split = stat(rotated, &old) == 0 && stat(path, &active) == 0;
+    krtsp_source_stop(source);
+    remove_tree(dir);
+    CHECK(split && old.st_size <= 16*1024*1024 && active.st_size > 0 &&
+          active.st_size <= 16*1024*1024);
+    return true;
+}
+
 typedef bool (*test_function)(void);
 
 typedef struct test_case {
@@ -885,6 +909,7 @@ int
 main(void)
 {
     static const test_case tests[] = {
+        {"active log rotation", test_active_log_rotation},
         {"writer lifetime", test_writer_lifetime},
         {"open segment progress", test_open_segment_progress},
         {"private diagnostics", test_private_diagnostics},
