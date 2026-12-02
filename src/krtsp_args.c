@@ -71,6 +71,7 @@ void krtsp_args_request_init(krtsp_args_request *request)
     request->segment_mkdir = false;
     request->segment_list = NULL;
     request->input_file = NULL;
+    request->frame_timestamps = NULL;
 }
 
 /* Append one NUL-terminated argument, pointing the next argv slot at it. */
@@ -350,6 +351,26 @@ size_t krtsp_build_argv(
             push_arg(&writer, "-vf");
             push_arg(&writer, filters);
         }
+    }
+
+    if (request->frame_timestamps != NULL &&
+        request->frame_timestamps[0] != '\0') {
+        /* The input's own frames at their own times: the default for a
+         * raw pipe is a constant rate, which repeats and drops frames of
+         * a variable-rate recording until no frame on the pipe can be
+         * trusted to be a distinct moment.  The encoder time base is
+         * microseconds because the default, 1/frame-rate, rounds every
+         * timestamp of such a recording to the nearest nominal frame.
+         * The stats line is written, and flushed, before the frame
+         * reaches the encoder, so it always precedes the frame's pixels. */
+        push_arg(&writer, "-fps_mode");
+        push_arg(&writer, "passthrough");
+        push_arg(&writer, "-enc_time_base:v");
+        push_arg(&writer, "1/1000000");
+        push_arg(&writer, "-stats_enc_pre:v");
+        push_arg(&writer, request->frame_timestamps);
+        push_arg(&writer, "-stats_enc_pre_fmt:v");
+        push_arg(&writer, "{n} {pts} {tb}");
     }
 
     /* Frames go to stdout, where a fixed pixel format makes the pipe

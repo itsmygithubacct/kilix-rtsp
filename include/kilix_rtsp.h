@@ -204,12 +204,28 @@ typedef struct krtsp_args_request {
      * every local user can read it.  NULL puts the URL in argv as before.
      */
     const char *input_file;
+
+    /*
+     * Where ffmpeg writes one line per decoded frame, "<n> <pts> <tb>", in
+     * the order the frames reach the pipe; NULL (the default) adds nothing
+     * to the command line.  Decode sink only.
+     *
+     * Setting it also passes every decoded frame through at its own time
+     * (-fps_mode passthrough) in a microsecond time base, rather than
+     * duplicating and dropping frames to a constant rate, so each frame
+     * on the pipe is a real frame of the input and its line says when it
+     * is.  Needs -stats_enc_pre, which arrived in ffmpeg 6.1: check
+     * krtsp_ffmpeg_supports_frame_timestamps() first.
+     */
+    const char *frame_timestamps;
 } krtsp_args_request;
 
 /* Bounds for krtsp_build_argv() callers sizing their own storage.
  * Storage allows for password escaping, which can triple the length of
- * the userinfo, on top of the 512-byte URL a source accepts. */
-#define KRTSP_ARGV_MAX 64
+ * the userinfo, on top of the 512-byte URL a source accepts.  The argv
+ * bound covers the longest request (both sinks, audio, a date hierarchy,
+ * frame timestamps) with room to spare. */
+#define KRTSP_ARGV_MAX 80
 #define KRTSP_ARGV_STORAGE_MAX 2048
 
 void krtsp_args_request_init(krtsp_args_request *request);
@@ -532,6 +548,33 @@ typedef struct krtsp_source_options {
      * rotation without tolerating a dead sink.
      */
     int segment_stall_ms;
+
+    /*
+     * Report each frame's presentation timestamp through
+     * krtsp_source_borrow_frame().  Default false.
+     *
+     * Decode-only sources; ignored with KRTSP_ROLE_RECORD.  The decoder
+     * then delivers the input's own frames at their own times instead of
+     * resampling to a constant rate, which is what a variable-rate
+     * recording needs for anything that steps or paces by time.  When the
+     * ffmpeg binary cannot report timestamps (older than 6.1), the command
+     * line is exactly what it would have been without this, and frames
+     * arrive with has_pts false.
+     */
+    bool timestamps;
+
+    /*
+     * Deliver every frame instead of the newest.  Default false.
+     *
+     * The reader does not take the next frame off the pipe until the
+     * previous one has been borrowed, so ffmpeg is held back by the pipe
+     * and nothing is dropped: the consumer paces playback, pauses it by
+     * not borrowing, and single-steps it one borrow at a time.  For local
+     * inputs being played back; a live camera behind a paused consumer
+     * would buffer in the network instead.  Stall detection is suspended
+     * while the source is waiting for the consumer.
+     */
+    bool sequential;
 } krtsp_source_options;
 
 void krtsp_source_options_init(krtsp_source_options *options);
@@ -558,6 +601,28 @@ void krtsp_source_stop(krtsp_source *source);
  */
 const uint8_t *krtsp_source_borrow(krtsp_source *source, int *age_ms);
 void krtsp_source_release(krtsp_source *source);
+
+/*
+ * What is known about a borrowed frame.  `sequence` counts this source's
+ * frames from 1 across restarts, so a caller can tell a new frame from
+ * one it has already seen.  `pts_us` is the frame's presentation time in
+ * microseconds from the start of the input - seek_seconds included, so a
+ * source opened 30 s into a file reports its first frame at 30 s or
+ * later - and is meaningful only when has_pts is true, which needs
+ * options.timestamps and an ffmpeg that can report them.
+ */
+typedef struct krtsp_frame_info {
+    uint64_t sequence;
+    bool has_pts;
+    int64_t pts_us;
+} krtsp_frame_info;
+
+/*
+ * krtsp_source_borrow() plus what is known about the frame.  `info` may
+ * be NULL.  Release with krtsp_source_release() as usual.
+ */
+const uint8_t *krtsp_source_borrow_frame(
+    krtsp_source *source, krtsp_frame_info *info, int *age_ms);
 
 /*
  * Overall health: the more severe of the roles in use, so a source whose
@@ -601,6 +666,14 @@ bool krtsp_ffmpeg_needs_legacy_timeout(const char *ffmpeg_path);
  * should check the same thing rather than discover it overnight.
  */
 bool krtsp_ffmpeg_supports_segment_mkdir(const char *ffmpeg_path);
+
+/*
+ * Whether this ffmpeg can report per-frame timestamps
+ * (-stats_enc_pre, ffmpeg 6.1 and later).  Probed once per binary.
+ * krtsp_source checks this itself when options.timestamps is set; a
+ * caller choosing how to pace playback can ask the same question.
+ */
+bool krtsp_ffmpeg_supports_frame_timestamps(const char *ffmpeg_path);
 
 /* ------------------------- paths and configuration ---------------------- */
 

@@ -900,6 +900,174 @@ static bool test_active_log_rotation(void)
 
 typedef bool (*test_function)(void);
 
+/* ------------------------- timestamped playback ------------------------- */
+
+/* The same fake under a different spelling, so the per-binary capability
+ * cache asks it again rather than reusing another test's answer. */
+static const char *fake_alias(char *out, size_t size, const char *dot)
+{
+    const char *path = fake_path();
+    const char *slash = strrchr(path, '/');
+
+    if (slash == NULL) {
+        (void)snprintf(out, size, "./%s%s", dot, path);
+    } else {
+        (void)snprintf(out, size, "%.*s/%s%s", (int)(slash - path), path,
+                       dot, slash + 1);
+    }
+    return out;
+}
+
+static const int64_t vfr_pts[] = {0, 37000, 112000, 500000, 1533000, 2501000};
+
+static bool test_sequential_frames_carry_timestamps(void)
+{
+    krtsp_source_options options;
+    krtsp_source *source = NULL;
+    krtsp_source_stats stats;
+    char directory[256];
+    char argv_log[512];
+    char alias[512];
+    uint64_t last = 0u;
+    size_t seen = 0u;
+    bool asked;
+
+    CHECK(make_record_dir(directory, sizeof(directory), "timestamps"));
+    CHECK(snprintf(argv_log, sizeof(argv_log), "%s/argv.log", directory) > 0);
+    configure_fake("normal", 6, 5);
+    (void)setenv("FAKE_FFMPEG_ARGV_LOG", argv_log, 1);
+    (void)setenv("FAKE_FFMPEG_TIMESTAMPS", "1", 1);
+    (void)setenv("FAKE_FFMPEG_PTS_US", "0,37000,112000,500000,1533000,2501000", 1);
+    base_options(&options);
+    options.ffmpeg_path = fake_alias(alias, sizeof(alias), "./");
+    options.timestamps = true;
+    options.sequential = true;
+    options.seek_seconds = 2;
+    options.max_consecutive_failures = 1;
+    CHECK(krtsp_source_start(&source, "/tmp/synthetic-recording.mkv", &options));
+    /* A consumer far slower than the decoder, which also stops for longer
+     * than the stall timeout: every frame must still arrive, in order,
+     * with its own time, and waiting must not count as a wedge. */
+    for (int waited = 0; waited < 8000 && seen < 6u; waited += 20) {
+        krtsp_frame_info info;
+        const uint8_t *pixels = krtsp_source_borrow_frame(source, &info, NULL);
+
+        if (pixels != NULL && info.sequence != last) {
+            CHECK(info.sequence == last + 1u);
+            CHECK(info.has_pts);
+            CHECK(info.pts_us == vfr_pts[seen] + 2000000);
+            CHECK(pixels[0] == (uint8_t)(seen + 1u));
+            last = info.sequence;
+            seen++;
+        }
+        if (pixels != NULL) {
+            krtsp_source_release(source);
+        }
+        sleep_ms(seen == 3u ? 1200 : 20);
+    }
+    CHECK(wait_for_status(source, KRTSP_FAILED, 3000));
+    krtsp_source_get_stats(source, &stats);
+    krtsp_source_stop(source);
+    asked = file_contains(argv_log, "-stats_enc_pre:v\tpipe:3") &&
+            file_contains(argv_log, "-fps_mode\tpassthrough");
+    (void)unsetenv("FAKE_FFMPEG_ARGV_LOG");
+    (void)unsetenv("FAKE_FFMPEG_TIMESTAMPS");
+    (void)unsetenv("FAKE_FFMPEG_PTS_US");
+    remove_tree(directory);
+    CHECK(seen == 6u);
+    CHECK(asked);
+    CHECK(stats.frames == 6u && stats.dropped == 0u);
+    CHECK(stats.stalls == 0u && stats.restarts == 0u);
+    return true;
+}
+
+static bool test_timestamps_need_a_capable_binary(void)
+{
+    krtsp_source_options options;
+    krtsp_source *source = NULL;
+    krtsp_frame_info info = {.sequence = 0u, .has_pts = true, .pts_us = 7};
+    char directory[256];
+    char argv_log[512];
+    char probe_log[512];
+    char alias[512];
+    const uint8_t *pixels;
+    bool flagged;
+    bool probed;
+    bool received;
+
+    CHECK(make_record_dir(directory, sizeof(directory), "no-timestamps"));
+    CHECK(snprintf(argv_log, sizeof(argv_log), "%s/argv.log", directory) > 0);
+    CHECK(snprintf(probe_log, sizeof(probe_log), "%s/probe.log", directory) > 0);
+    configure_fake("normal", -1, 10);
+    (void)setenv("FAKE_FFMPEG_ARGV_LOG", argv_log, 1);
+    (void)setenv("FAKE_FFMPEG_PROBE_LOG", probe_log, 1);
+    (void)unsetenv("FAKE_FFMPEG_TIMESTAMPS");
+
+    /* Not asked for: no probe, no flags, no timestamps. */
+    base_options(&options);
+    CHECK(krtsp_source_start(&source, "/tmp/synthetic-recording.mkv", &options));
+    received = wait_for_frames(source, 2u, 2000);
+    pixels = krtsp_source_borrow_frame(source, &info, NULL);
+    CHECK(pixels != NULL && info.sequence > 0u && !info.has_pts);
+    krtsp_source_release(source);
+    krtsp_source_stop(source);
+    probed = file_contains(probe_log, "help");
+    CHECK(received && !probed);
+
+    /* Asked for, on a binary that cannot: the command line is unchanged
+     * and frames say they have no time rather than inventing one. */
+    base_options(&options);
+    options.ffmpeg_path = fake_alias(alias, sizeof(alias), "././");
+    options.timestamps = true;
+    CHECK(krtsp_source_start(&source, "/tmp/synthetic-recording.mkv", &options));
+    received = wait_for_frames(source, 2u, 2000);
+    pixels = krtsp_source_borrow_frame(source, &info, NULL);
+    CHECK(pixels != NULL && !info.has_pts);
+    krtsp_source_release(source);
+    krtsp_source_stop(source);
+    probed = file_contains(probe_log, "help");
+    flagged = file_contains(argv_log, "-stats_enc_pre") ||
+              file_contains(argv_log, "-fps_mode");
+    (void)unsetenv("FAKE_FFMPEG_ARGV_LOG");
+    (void)unsetenv("FAKE_FFMPEG_PROBE_LOG");
+    remove_tree(directory);
+    CHECK(received && probed && !flagged);
+    return true;
+}
+
+static bool test_stop_while_waiting_for_the_consumer(void)
+{
+    krtsp_source_options options;
+    krtsp_source *source = NULL;
+    struct timespec before;
+    struct timespec after;
+    long long elapsed_ms;
+
+    configure_fake("normal", -1, 5);
+    base_options(&options);
+    options.sequential = true;
+    CHECK(krtsp_source_start(&source, "/tmp/synthetic-recording.mkv", &options));
+    CHECK(wait_for_frames(source, 1u, 2000));
+    CHECK(krtsp_source_borrow(source, NULL) != NULL);
+    krtsp_source_release(source);
+    CHECK(wait_for_frames(source, 2u, 2000));
+    sleep_ms(300);
+    {
+        krtsp_source_stats stats;
+
+        /* Two frames and then nothing: the reader is holding ffmpeg. */
+        krtsp_source_get_stats(source, &stats);
+        CHECK(stats.frames == 2u);
+    }
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &before) == 0);
+    krtsp_source_stop(source);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &after) == 0);
+    elapsed_ms = (long long)(after.tv_sec - before.tv_sec) * 1000 +
+                 (after.tv_nsec - before.tv_nsec) / 1000000;
+    CHECK(elapsed_ms < 3000);
+    return true;
+}
+
 typedef struct test_case {
     const char *name;
     test_function function;
@@ -915,6 +1083,12 @@ main(void)
         {"private diagnostics", test_private_diagnostics},
         {"default local source does not seek", test_default_local_source_does_not_seek},
         {"frames arrive", test_frames_arrive},
+        {"sequential frames carry timestamps",
+         test_sequential_frames_carry_timestamps},
+        {"timestamps need a capable binary",
+         test_timestamps_need_a_capable_binary},
+        {"stop while waiting for the consumer",
+         test_stop_while_waiting_for_the_consumer},
         {"child exit restarts", test_child_exit_restarts},
         {"wedged camera is detected", test_wedged_camera_is_detected},
         {"grace period protects slow start",

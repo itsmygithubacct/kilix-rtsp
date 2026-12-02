@@ -38,6 +38,13 @@
  *   FAKE_FFMPEG_SEGMENT_MS        spacing between those touches
  *   FAKE_FFPROBE_MODE             valid, silent, flood, fail, or validate;
  *                                 makes this binary act as ffprobe instead
+ *   FAKE_FFMPEG_TIMESTAMPS        when nonzero, `-h long` lists the options
+ *                                 frame timestamps need, and a
+ *                                 -stats_enc_pre:v pipe:N argument gets a
+ *                                 "<n> <pts> 1/1000000" line per frame on
+ *                                 descriptor N, ahead of the frame
+ *   FAKE_FFMPEG_PTS_US            comma-separated pts for those lines;
+ *                                 frames past the list continue 40 ms apart
  *
  * Each frame is filled with a single byte that increments per frame, so a
  * reader can detect both torn frames and lost ones.
@@ -143,6 +150,9 @@ int main(int argc, char **argv)
     int segment_ms = 200;
     int written = 0;
     long long last_segment = 0;
+    FILE *stats = NULL;
+    const char *pts_list = getenv("FAKE_FFMPEG_PTS_US");
+    long long pts = 0;
 
     if (probe_mode != NULL && probe_mode[0] != '\0') {
         if (strcmp(probe_mode, "silent") == 0) {
@@ -215,6 +225,18 @@ int main(int argc, char **argv)
             (void)printf("  -strftime          <boolean>    E..........\n");
             if (env_int("FAKE_FFMPEG_MKDIR", 0) != 0) {
                 (void)printf("  -strftime_mkdir    <boolean>    E..........\n");
+            }
+            return 0;
+        }
+        if (strcmp(argv[index], "-h") == 0 && index + 1 < argc &&
+            strcmp(argv[index + 1], "long") == 0) {
+            log_probe("help");
+            (void)printf("Per-file main options:\n");
+            if (env_int("FAKE_FFMPEG_TIMESTAMPS", 0) != 0) {
+                (void)printf("-fps_mode[:<stream_spec>]  set framerate mode\n");
+                (void)printf("-enc_time_base[:<stream_spec>]  encoder time base\n");
+                (void)printf("-stats_enc_pre[:<stream_spec>]  write stats\n");
+                (void)printf("-stats_enc_pre_fmt[:<stream_spec>]  stats format\n");
             }
             return 0;
         }
@@ -304,6 +326,12 @@ int main(int argc, char **argv)
         }
         for (;;) sleep_ms(1000);
     }
+    for (int index = 1; index + 1 < argc; ++index) {
+        if (strcmp(argv[index], "-stats_enc_pre:v") == 0 &&
+            strncmp(argv[index + 1], "pipe:", 5u) == 0) {
+            stats = fdopen(atoi(argv[index + 1] + 5), "w");
+        }
+    }
     if (width <= 0 || height <= 0) {
         return 2;
     }
@@ -329,6 +357,19 @@ int main(int argc, char **argv)
                 last_segment = now;
                 written++;
             }
+        }
+        if (stats != NULL) {
+            /* Like ffmpeg: the line is flushed before the frame. */
+            if (pts_list != NULL && pts_list[0] != '\0') {
+                char *next;
+
+                pts = strtoll(pts_list, &next, 10);
+                pts_list = *next == ',' ? next + 1 : NULL;
+            } else if (emitted > 0) {
+                pts += 40000;
+            }
+            (void)fprintf(stats, "%d %lld 1/1000000\n", emitted, pts);
+            (void)fflush(stats);
         }
         memset(frame, (unsigned char)((emitted % 254) + 1), frame_size);
         if (!write_all(frame, frame_size)) {

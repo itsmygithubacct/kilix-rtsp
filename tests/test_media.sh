@@ -27,3 +27,18 @@ wait "$first"
 wait "$second"
 cmp "$dir/cam1" "$dir/live"
 cmp "$dir/cam2" "$dir/live"
+# Variable-rate playback: every frame, in order, at its own time, even for
+# a consumer slower than the decoder, and from a seek as well.
+ffmpeg -nostdin -v error -f lavfi -i testsrc2=s=64x48:r=10 -frames:v 6 \
+    -vf "settb=1/1000,setpts='eq(N,1)*37+eq(N,2)*112+eq(N,3)*500+eq(N,4)*1533+eq(N,5)*2501'" \
+    -fps_mode passthrough -c:v mpeg4 -g 100 -threads 1 "$dir/vfr.mkv"
+status=0
+"$fixture" --timestamps "$dir/vfr.mkv" 0 > "$dir/vfr.pts" || status=$?
+if [ "$status" -eq 3 ]; then
+    echo 'skipping frame timestamps (ffmpeg cannot report them)'
+else
+    test "$status" -eq 0
+    printf '0\n37000\n112000\n500000\n1533000\n2501000\n' | cmp - "$dir/vfr.pts"
+    "$fixture" --timestamps "$dir/vfr.mkv" 1 > "$dir/vfr-seek.pts"
+    printf '1533000\n2501000\n' | cmp - "$dir/vfr-seek.pts"
+fi

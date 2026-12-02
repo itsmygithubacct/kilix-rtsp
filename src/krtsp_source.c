@@ -41,6 +41,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -96,6 +97,26 @@ struct krtsp_source {
     bool stopping;
     pid_t child;
     int pipe_read;
+    int stats_read;                /* per-frame timestamp lines, or -1 */
+
+    /* options.timestamps, granted: decode-only and an ffmpeg that can
+     * report them.  Fixed at start. */
+    bool timestamps;
+    /* Each published frame's timestamp, by ring sequence, guarded by
+     * `lock`.  A few entries, so a consumer borrowing a moment after a
+     * publish still finds its frame's entry. */
+    struct {
+        uint64_t sequence;
+        int64_t pts_us;
+        bool valid;
+    } pts[8];
+    /* options.sequential: the reader waits on `consumed` until the
+     * newest frame has been borrowed. */
+    pthread_cond_t consumed;
+    bool consumed_ready;
+    bool abandon;                  /* the reader must not wait; `lock` */
+    uint64_t taken;                /* newest sequence borrowed; `lock` */
+    _Atomic bool awaiting_consumer;
 
     _Atomic int status;
     _Atomic long long last_frame_ms;
@@ -145,6 +166,8 @@ void krtsp_source_options_init(krtsp_source_options *options)
     options->segment_seconds = 0;
     options->record_audio = false;
     options->segment_stall_ms = 0;
+    options->timestamps = false;
+    options->sequential = false;
 }
 
 const char *krtsp_status_name(krtsp_status status)
@@ -164,6 +187,7 @@ const char *krtsp_status_name(krtsp_status status)
 #define PROBE_CACHE_MAX 8
 #define PROBE_LEGACY_TIMEOUT 1u
 #define PROBE_SEGMENT_MKDIR 2u
+#define PROBE_FRAME_TIMESTAMPS 4u
 #define PROBE_PATH_MAX 256
 
 typedef struct probe_cache_entry {
@@ -188,6 +212,32 @@ static bool probe_segment_mkdir(const char *ffmpeg_path)
     return krtsp_exec_capture(ffmpeg_path, argv, output, sizeof(output), 5000, -1) ==
                0 &&
            strstr(output, "strftime_mkdir") != NULL;
+}
+
+/* Every option frame timestamps need, by name, from the binary's own
+ * help: a flag it lacks fails the whole spawn, so a guess is not good
+ * enough.  -stats_enc_pre arrived in ffmpeg 6.1 and is the newest of
+ * them. */
+static bool probe_frame_timestamps(const char *ffmpeg_path)
+{
+    const size_t capacity = 256u * 1024u;
+    char *output = malloc(capacity);
+    char *argv[] = {
+        (char *)ffmpeg_path, (char *)"-hide_banner", (char *)"-h",
+        (char *)"long", NULL
+    };
+    bool supported;
+
+    if (output == NULL) {
+        return false;
+    }
+    supported = krtsp_exec_capture(ffmpeg_path, argv, output, capacity, 5000,
+                                   -1) == 0 &&
+                strstr(output, "-stats_enc_pre_fmt") != NULL &&
+                strstr(output, "-fps_mode") != NULL &&
+                strstr(output, "-enc_time_base") != NULL;
+    free(output);
+    return supported;
 }
 
 static bool probe_legacy_timeout(const char *ffmpeg_path)
@@ -325,6 +375,15 @@ bool krtsp_ffmpeg_supports_segment_mkdir(const char *ffmpeg_path)
                         probe_segment_mkdir);
 }
 
+bool krtsp_ffmpeg_supports_frame_timestamps(const char *ffmpeg_path)
+{
+    if (ffmpeg_path == NULL || ffmpeg_path[0] == '\0') {
+        ffmpeg_path = "ffmpeg";
+    }
+    return cached_probe(ffmpeg_path, PROBE_FRAME_TIMESTAMPS,
+                        probe_frame_timestamps);
+}
+
 bool krtsp_ffmpeg_needs_legacy_timeout(const char *ffmpeg_path)
 {
     if (ffmpeg_path == NULL || ffmpeg_path[0] == '\0') {
@@ -405,6 +464,8 @@ static void fill_args_request(const krtsp_source *source,
     request->segment_list = source->segment_list[0] != '\0'
                                 ? source->segment_list
                                 : NULL;
+    /* The child sees its end of the timestamp pipe as descriptor 3. */
+    request->frame_timestamps = source->timestamps ? "pipe:3" : NULL;
 }
 
 static bool move_above_stdio(int *fd)
@@ -678,7 +739,7 @@ fail:
 }
 #endif
 
-static pid_t spawn_child(krtsp_source *source, int *read_fd)
+static pid_t spawn_child(krtsp_source *source, int *read_fd, int *stats_fd)
 {
     char *argv[KRTSP_ARGV_MAX];
     char storage[KRTSP_ARGV_STORAGE_MAX];
@@ -688,6 +749,7 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
     sigset_t defaults;
     sigset_t mask;
     int fds[2] = {-1, -1};
+    int stats[2] = {-1, -1};
     int err_fd = -1;
     int input_fd = -1;
     bool decode = (source->roles & (unsigned)KRTSP_ROLE_DECODE) != 0u;
@@ -696,6 +758,7 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
     int rc;
 
     *read_fd = -1;
+    *stats_fd = -1;
     fill_args_request(source, &request);
     if (krtsp_url_has_userinfo(request.url) &&
         (is_rtsp_url(request.url) || is_http_url(request.url))) {
@@ -718,6 +781,29 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
     if (decode && (!pipe_cloexec(fds) || !move_above_stdio(&fds[0]) ||
                    !move_above_stdio(&fds[1]))) {
         goto fail;
+    }
+    if (source->timestamps) {
+        /* The child's copy is placed at 3 by the last file action, so it
+         * must not already be 3 or below: an earlier action could close
+         * or replace it.  The parent's end never blocks - each line is
+         * flushed before its frame's pixels, so by the time a whole frame
+         * has been read its line is either there or will never be. */
+        int moved;
+
+        if (!pipe_cloexec(stats)) {
+            goto fail;
+        }
+        moved = fcntl(stats[1], F_DUPFD_CLOEXEC, 10);
+        if (moved < 0) {
+            goto fail;
+        }
+        (void)close(stats[1]);
+        stats[1] = moved;
+        if (!move_above_stdio(&stats[0]) ||
+            fcntl(stats[0], F_SETFL, fcntl(stats[0], F_GETFL) | O_NONBLOCK) !=
+                0) {
+            goto fail;
+        }
     }
     err_fd = open_log_fd(source->options.log_path);
     if (err_fd >= 0 && source->options.log_path != NULL &&
@@ -776,6 +862,11 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
                0) {
         goto actions_fail;
     }
+    if (stats[1] >= 0 &&
+        (posix_spawn_file_actions_adddup2(&actions, stats[1], 3) != 0 ||
+         posix_spawn_file_actions_addclose(&actions, stats[1]) != 0)) {
+        goto actions_fail;
+    }
 
     rc = posix_spawnp(&pid, source->ffmpeg, &actions, &attributes, argv,
                       environ);
@@ -792,6 +883,10 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
         (void)close(fds[1]);
         *read_fd = fds[0];
     }
+    if (stats[1] >= 0) {
+        (void)close(stats[1]);
+        *stats_fd = stats[0];
+    }
     return pid;
 
 actions_fail:
@@ -807,6 +902,12 @@ fail:
     }
     if (fds[1] >= 0) {
         (void)close(fds[1]);
+    }
+    if (stats[0] >= 0) {
+        (void)close(stats[0]);
+    }
+    if (stats[1] >= 0) {
+        (void)close(stats[1]);
     }
     return -1;
 }
@@ -850,16 +951,126 @@ static void terminate_child(pid_t pid)
 
 /* ------------------------------- threads -------------------------------- */
 
+/* Timestamp lines from one child: "<n> <pts> <num>/<den>". */
+typedef struct timestamp_lines {
+    char text[512];
+    size_t held;
+    bool closed;
+} timestamp_lines;
+
+/*
+ * The timestamp of the child's frame `index`, counted from 0.
+ *
+ * Matched by the frame number ffmpeg prints rather than by position, so
+ * a line that is missing or late costs that one frame its timestamp
+ * instead of shifting every later frame onto its neighbour's.  Lines for
+ * earlier frames are discarded; a line for a later frame is kept for it.
+ */
+static bool next_timestamp(int fd, timestamp_lines *lines, uint64_t index,
+                           int64_t *pts_us)
+{
+    for (;;) {
+        char *end = memchr(lines->text, '\n', lines->held);
+
+        if (end != NULL) {
+            unsigned long long number;
+            long long pts;
+            long long num;
+            long long den;
+            size_t used = (size_t)(end - lines->text) + 1u;
+            bool parsed;
+
+            *end = '\0';
+            parsed = sscanf(lines->text, "%llu %lld %lld/%lld", &number, &pts,
+                            &num, &den) == 4 &&
+                     num > 0 && den > 0;
+            if (parsed && number > index) {
+                *end = '\n';
+                return false;
+            }
+            (void)memmove(lines->text, lines->text + used,
+                          lines->held - used);
+            lines->held -= used;
+            if (!parsed || number < index) {
+                continue;
+            }
+            if (num == 1 && den == 1000000) {
+                *pts_us = (int64_t)pts;
+            } else {
+                *pts_us = (int64_t)llround((double)pts * (double)num *
+                                           1000000.0 / (double)den);
+            }
+            return true;
+        }
+        if (lines->held == sizeof(lines->text)) {
+            /* A line longer than any ffmpeg writes: drop it whole. */
+            lines->held = 0u;
+        }
+        if (lines->closed || fd < 0) {
+            return false;
+        }
+        {
+            ssize_t count = read(fd, lines->text + lines->held,
+                                 sizeof(lines->text) - lines->held);
+
+            if (count > 0) {
+                lines->held += (size_t)count;
+            } else if (count < 0 && errno == EINTR) {
+                continue;
+            } else {
+                if (count == 0) {
+                    lines->closed = true;
+                }
+                return false;
+            }
+        }
+    }
+}
+
+/*
+ * Sequential delivery: hold the next read until the newest frame has
+ * been borrowed.  ffmpeg then blocks on the pipe, which is the
+ * backpressure a paused or slow consumer needs.  Waiting is not silence,
+ * so the stall timer is told and restarted afterwards.
+ */
+static bool wait_for_consumer(krtsp_source *source)
+{
+    uint64_t published = 0u;
+    bool proceed;
+
+    krtsp_frame_stats(source->frame, &published, NULL);
+    pthread_mutex_lock(&source->lock);
+    while (!source->stopping && !source->abandon &&
+           source->taken < published) {
+        atomic_store(&source->awaiting_consumer, true);
+        (void)pthread_cond_wait(&source->consumed, &source->lock);
+    }
+    proceed = !source->stopping && !source->abandon;
+    atomic_store(&source->last_frame_ms, monotonic_ms());
+    atomic_store(&source->awaiting_consumer, false);
+    pthread_mutex_unlock(&source->lock);
+    return proceed;
+}
+
 static void *reader_main(void *argument)
 {
     krtsp_source *source = argument;
+    timestamp_lines lines = {.held = 0u, .closed = false};
+    uint64_t index = 0u;
+    int64_t offset_us = 0;
 
+    if (!is_rtsp_url(source->url) && source->options.seek_seconds > 0) {
+        /* ffmpeg reports times from where it was told to start. */
+        offset_us = (int64_t)source->options.seek_seconds * 1000000;
+    }
     for (;;) {
         uint8_t *buffer;
         int fd;
+        int stats_fd;
 
         pthread_mutex_lock(&source->lock);
         fd = source->pipe_read;
+        stats_fd = source->stats_read;
         pthread_mutex_unlock(&source->lock);
         if (fd < 0) {
             break;
@@ -873,6 +1084,22 @@ static void *reader_main(void *argument)
         if (!read_full(fd, buffer, source->frame_size)) {
             break;
         }
+        if (source->timestamps) {
+            /* Recorded under the sequence the publish below will assign,
+             * before it, so a consumer never borrows a frame whose entry
+             * is not there yet.  Only this thread publishes. */
+            uint64_t published = 0u;
+            int64_t pts_us = 0;
+            bool known = next_timestamp(stats_fd, &lines, index, &pts_us);
+
+            krtsp_frame_stats(source->frame, &published, NULL);
+            pthread_mutex_lock(&source->lock);
+            source->pts[(published + 1u) % 8u].sequence = published + 1u;
+            source->pts[(published + 1u) % 8u].pts_us = pts_us + offset_us;
+            source->pts[(published + 1u) % 8u].valid = known;
+            pthread_mutex_unlock(&source->lock);
+        }
+        index++;
         krtsp_frame_publish(source->frame, NULL);
         atomic_fetch_add(&source->frames, 1ull);
         {
@@ -884,6 +1111,9 @@ static void *reader_main(void *argument)
                 &source->decode_online_since_ms, &not_online, now);
         }
         atomic_store(&source->status, (int)KRTSP_ONLINE);
+        if (source->options.sequential && !wait_for_consumer(source)) {
+            break;
+        }
     }
     return NULL;
 }
@@ -1040,6 +1270,7 @@ static void *supervisor_main(void *argument)
 
     while (!is_stopping(source)) {
         int read_fd = -1;
+        int stats_fd = -1;
         pid_t pid;
         long long started;
         bool stalled = false;
@@ -1058,7 +1289,7 @@ static void *supervisor_main(void *argument)
             source->segment_mtime_ns =
                 segment_mtime_ns(source->segment_list);
         }
-        pid = spawn_child(source, &read_fd);
+        pid = spawn_child(source, &read_fd, &stats_fd);
         if (pid < 0) {
             set_role_status(source, KRTSP_OFFLINE);
             atomic_fetch_add(&source->consecutive_failures, 1);
@@ -1085,15 +1316,20 @@ static void *supervisor_main(void *argument)
         pthread_mutex_lock(&source->lock);
         source->child = pid;
         source->pipe_read = read_fd;
+        source->stats_read = stats_fd;
         pthread_mutex_unlock(&source->lock);
 
         if ((source->roles & (unsigned)KRTSP_ROLE_DECODE) != 0u &&
             pthread_create(&source->reader, NULL, reader_main, source) != 0) {
             terminate_child(pid);
             (void)close(read_fd);
+            if (stats_fd >= 0) {
+                (void)close(stats_fd);
+            }
             pthread_mutex_lock(&source->lock);
             source->child = -1;
             source->pipe_read = -1;
+            source->stats_read = -1;
             pthread_mutex_unlock(&source->lock);
             set_role_status(source, KRTSP_OFFLINE);
             atomic_fetch_add(&source->consecutive_failures, 1);
@@ -1180,6 +1416,7 @@ static void *supervisor_main(void *argument)
             }
 
             if ((source->roles & (unsigned)KRTSP_ROLE_DECODE) != 0u &&
+                !atomic_load(&source->awaiting_consumer) &&
                 now - started > source->options.grace_ms &&
                 now - atomic_load(&source->last_frame_ms) >
                     source->options.stall_ms) {
@@ -1219,9 +1456,21 @@ static void *supervisor_main(void *argument)
          */
         pthread_mutex_lock(&source->lock);
         int fd_to_close = source->pipe_read;
-        source->pipe_read = -1;
+        int stats_to_close = source->stats_read;
         pid_t to_kill = source->child;
         source->child = -1;
+        if (to_kill > 0 || source->stopping) {
+            source->pipe_read = -1;
+            source->stats_read = -1;
+            /* A reader waiting for its consumer is not in read(), so
+             * killing the child would not release it. */
+            source->abandon = true;
+            pthread_cond_broadcast(&source->consumed);
+        }
+        /* Otherwise the child finished on its own, and what it wrote
+         * before exiting is still in the pipe: the reader delivers it
+         * and leaves at EOF.  A sequential reader keeps waiting for its
+         * consumer meanwhile; stopping still releases it. */
         pthread_mutex_unlock(&source->lock);
 
         if (to_kill > 0) {
@@ -1231,8 +1480,16 @@ static void *supervisor_main(void *argument)
             (void)pthread_join(source->reader, NULL);
             source->reader_started = false;
         }
+        pthread_mutex_lock(&source->lock);
+        source->pipe_read = -1;
+        source->stats_read = -1;
+        source->abandon = false;
+        pthread_mutex_unlock(&source->lock);
         if (fd_to_close >= 0) {
             (void)close(fd_to_close);
+        }
+        if (stats_to_close >= 0) {
+            (void)close(stats_to_close);
         }
         if (is_stopping(source)) {
             break;
@@ -1353,6 +1610,7 @@ bool krtsp_source_start(
     source->roles = roles;
     source->child = -1;
     source->pipe_read = -1;
+    source->stats_read = -1;
     if (!copy_option_string(&source->owned_log_path,
                             &source->options.log_path, options->log_path) ||
         !copy_option_string(&source->owned_record_dir,
@@ -1378,6 +1636,11 @@ bool krtsp_source_start(
     }
     (void)snprintf(source->ffmpeg, sizeof(source->ffmpeg), "%s", binary);
     source->legacy_timeout = krtsp_ffmpeg_needs_legacy_timeout(source->ffmpeg);
+    /* Asked, decode-only, and supported - otherwise the command line is
+     * exactly what it was before timestamps existed. */
+    source->timestamps =
+        options->timestamps && roles == (unsigned)KRTSP_ROLE_DECODE &&
+        krtsp_ffmpeg_supports_frame_timestamps(source->ffmpeg);
 
     if ((source->roles & (unsigned)KRTSP_ROLE_RECORD) != 0u) {
         /* Probed, not assumed: ffmpeg 5.1 has -strftime but not
@@ -1444,10 +1707,18 @@ bool krtsp_source_start(
         }
         (void)pthread_condattr_destroy(&attributes);
     }
+    if (pthread_cond_init(&source->consumed, NULL) != 0) {
+        (void)pthread_cond_destroy(&source->wakeup);
+        (void)pthread_mutex_destroy(&source->lock);
+        free_source_storage(source);
+        return false;
+    }
+    source->consumed_ready = true;
     atomic_store(&source->status, (int)KRTSP_STARTING);
 
     if (pthread_create(&source->supervisor, NULL, supervisor_main,
                        source) != 0) {
+        (void)pthread_cond_destroy(&source->consumed);
         (void)pthread_cond_destroy(&source->wakeup);
         (void)pthread_mutex_destroy(&source->lock);
         free_source_storage(source);
@@ -1466,6 +1737,7 @@ void krtsp_source_stop(krtsp_source *source)
     pthread_mutex_lock(&source->lock);
     source->stopping = true;
     pthread_cond_broadcast(&source->wakeup);
+    pthread_cond_broadcast(&source->consumed);
     /* Kill the child from here too: the supervisor may be inside its
      * one-second wait, and the reader is blocked on a pipe that only the
      * child's death will close. */
@@ -1478,6 +1750,7 @@ void krtsp_source_stop(krtsp_source *source)
         (void)pthread_join(source->supervisor, NULL);
         source->supervisor_started = false;
     }
+    (void)pthread_cond_destroy(&source->consumed);
     (void)pthread_cond_destroy(&source->wakeup);
     (void)pthread_mutex_destroy(&source->lock);
     free_source_storage(source);
@@ -1491,10 +1764,53 @@ const uint8_t *krtsp_source_borrow(krtsp_source *source, int *age_ms)
 const uint8_t *krtsp_source_borrow_latest(
     krtsp_source *source, uint64_t *sequence, int *age_ms)
 {
+    const uint8_t *pixels;
+    uint64_t borrowed = 0u;
+
     if (source == NULL) {
         return NULL;
     }
-    return krtsp_frame_borrow(source->frame, sequence, age_ms);
+    pixels = krtsp_frame_borrow(source->frame, &borrowed, age_ms);
+    if (pixels != NULL && source->options.sequential) {
+        pthread_mutex_lock(&source->lock);
+        if (borrowed > source->taken) {
+            source->taken = borrowed;
+            pthread_cond_broadcast(&source->consumed);
+        }
+        pthread_mutex_unlock(&source->lock);
+    }
+    if (sequence != NULL) {
+        *sequence = borrowed;
+    }
+    return pixels;
+}
+
+const uint8_t *krtsp_source_borrow_frame(
+    krtsp_source *source, krtsp_frame_info *info, int *age_ms)
+{
+    uint64_t sequence = 0u;
+    const uint8_t *pixels =
+        krtsp_source_borrow_latest(source, &sequence, age_ms);
+
+    if (info == NULL) {
+        return pixels;
+    }
+    info->sequence = 0u;
+    info->has_pts = false;
+    info->pts_us = 0;
+    if (pixels != NULL) {
+        info->sequence = sequence;
+        if (source->timestamps) {
+            pthread_mutex_lock(&source->lock);
+            if (source->pts[sequence % 8u].valid &&
+                source->pts[sequence % 8u].sequence == sequence) {
+                info->has_pts = true;
+                info->pts_us = source->pts[sequence % 8u].pts_us;
+            }
+            pthread_mutex_unlock(&source->lock);
+        }
+    }
+    return pixels;
 }
 
 void krtsp_source_release(krtsp_source *source)

@@ -775,6 +775,55 @@ test_log_text_is_redacted(void)
     return true;
 }
 
+static bool
+test_frame_timestamps_are_opt_in(void)
+{
+    krtsp_args_request request;
+    size_t count;
+    size_t output = 0u;
+    size_t stats = 0u;
+
+    krtsp_args_request_init(&request);
+    CHECK(request.frame_timestamps == NULL);
+    request.url = "/tmp/clip.mkv";
+    request.width = 640;
+    request.height = 360;
+    count = build(&request);
+    CHECK(count > 0u);
+    CHECK(!has_arg(count, "-fps_mode"));
+    CHECK(!has_arg(count, "-stats_enc_pre:v"));
+
+    /* The longest command line this library builds, with timestamps on,
+     * still fits the documented bounds. */
+    request.url = sample_url;
+    request.fps_cap = 5;
+    request.letterbox = true;
+    request.roles = (unsigned)(KRTSP_ROLE_DECODE | KRTSP_ROLE_RECORD);
+    request.record_dir = "/tmp/recordings";
+    request.record_audio = true;
+    request.segment_mkdir = true;
+    request.segment_list = "/tmp/recordings/.segments";
+    request.frame_timestamps = "pipe:3";
+    count = build(&request);
+    CHECK(count > 0u);
+    CHECK(has_pair(count, "-fps_mode", "passthrough"));
+    CHECK(has_pair(count, "-enc_time_base:v", "1/1000000"));
+    CHECK(has_pair(count, "-stats_enc_pre:v", "pipe:3"));
+    CHECK(has_pair(count, "-stats_enc_pre_fmt:v", "{n} {pts} {tb}"));
+    /* Per-output options: they belong to the decode sink, ahead of its
+     * "-", and never to the record sink after it. */
+    for (size_t index = 0u; index < count; ++index) {
+        if (strcmp(argv[index], "-") == 0) {
+            output = index;
+        } else if (strcmp(argv[index], "-stats_enc_pre:v") == 0) {
+            stats = index;
+        }
+    }
+    CHECK(output > 0u && stats > 0u && stats < output);
+    CHECK(count_arg(count, "-fps_mode") == 1u);
+    return true;
+}
+
 typedef struct test_case {
     const char *name;
     test_function function;
@@ -804,7 +853,8 @@ main(void)
         {"argv escapes the url", test_argv_escapes_the_url},
         {"log text is redacted", test_log_text_is_redacted},
         {"input file keeps the url off argv",
-         test_input_file_keeps_the_url_off_argv}
+         test_input_file_keeps_the_url_off_argv},
+        {"frame timestamps are opt in", test_frame_timestamps_are_opt_in}
     };
     size_t passed = 0u;
 
