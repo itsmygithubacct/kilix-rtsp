@@ -799,6 +799,32 @@ static bool test_private_diagnostics(void)
     return true;
 }
 
+static bool test_open_segment_progress(void)
+{
+#ifdef __linux__
+    krtsp_source *source;
+    krtsp_source_options opt;
+    krtsp_source_stats stats;
+    char dir[256];
+    CHECK(make_record_dir(dir, sizeof(dir), "progress"));
+    base_options(&opt);
+    opt.roles = KRTSP_ROLE_RECORD;
+    opt.record_dir = dir;
+    opt.segment_stall_ms = 500;
+    opt.stable_ms = 600;
+    opt.max_consecutive_failures = 2;
+    configure_fake("open-segment", -1, 10);
+    CHECK(krtsp_source_start(&source, "fixture", &opt));
+    CHECK(wait_for_status(source, KRTSP_ONLINE, 2600));
+    CHECK(wait_for_restarts(source, 2, 13000));
+    krtsp_source_get_stats(source, &stats);
+    CHECK(stats.stalls == 2 && stats.consecutive_failures <= 1);
+    krtsp_source_stop(source);
+    remove_tree(dir);
+#endif
+    return true;
+}
+
 typedef bool (*test_function)(void);
 
 typedef struct test_case {
@@ -810,6 +836,7 @@ int
 main(void)
 {
     static const test_case tests[] = {
+        {"open segment progress", test_open_segment_progress},
         {"private diagnostics", test_private_diagnostics},
         {"default local source does not seek", test_default_local_source_does_not_seek},
         {"frames arrive", test_frames_arrive},
