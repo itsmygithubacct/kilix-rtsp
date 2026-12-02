@@ -4,6 +4,7 @@
 
 #include "krtsp_exec.h"
 
+#include "krtsp_input.h"
 #include "kilix_rtsp.h"
 
 #include <stdio.h>
@@ -32,7 +33,7 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
     argv[at++] = (char *)"error";
     /* Credentials stay off the command line, as for every other spawn. */
     if (krtsp_url_has_userinfo(url) &&
-        (strncmp(url, "rtsp://", 7) == 0 || strncmp(url, "rtsps://", 8) == 0)) {
+        (is_rtsp_url(url) || is_http_url(url))) {
         krtsp_args_request request;
 
         krtsp_args_request_init(&request);
@@ -44,11 +45,12 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
         argv[at++] = (char *)"-safe";
         argv[at++] = (char *)"0";
         argv[at++] = (char *)"-protocol_whitelist";
-        argv[at++] = (char *)"file,rtsp,rtsps,tcp,udp,rtp,tls,crypto";
+        argv[at++] = is_rtsp_url(url) ? (char *)"file,rtsp,rtsps,tcp,udp,rtp,tls,crypto"
+                                       : (char *)"file,http,https,tcp,tls,crypto";
         force_tcp = false;
         url = "/dev/stdin";
     }
-    if (force_tcp) {
+    if (force_tcp && is_rtsp_url(url)) {
         argv[at++] = (char *)"-rtsp_transport";
         argv[at++] = (char *)"tcp";
     }

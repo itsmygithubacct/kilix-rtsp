@@ -32,6 +32,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "krtsp_input.h"
 #include "kilix_rtsp.h"
 #include "krtsp_exec.h"
 #include "krtsp_source_internal.h"
@@ -583,8 +584,7 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
     *read_fd = -1;
     fill_args_request(source, &request);
     if (krtsp_url_has_userinfo(request.url) &&
-        (strncmp(request.url, "rtsp://", 7) == 0 ||
-         strncmp(request.url, "rtsps://", 8) == 0)) {
+        (is_rtsp_url(request.url) || is_http_url(request.url))) {
         /* Refuse rather than fall back to argv: a camera that cannot be
          * opened privately is an outage the supervisor retries, while a
          * fallback is a password published to every local account. */

@@ -186,6 +186,46 @@ static bool test_arguments_are_literal(void)
     return true;
 }
 
+static bool test_private_http(void)
+{
+    char marker[] = "/tmp/krtsp-http-XXXXXX";
+    char path[512];
+    char url[128];
+    char output[128];
+    krtsp_source_options opts;
+    krtsp_source *source = NULL;
+    int fd = mkstemp(marker);
+    FILE *f;
+
+    CHECK(fd >= 0);
+    close(fd);
+    snprintf(url, sizeof(url), "https://cam1:%ld@example.invalid/live", (long)getpid());
+    setenv("PRIVATE_INPUT_MARKER", marker, 1);
+    setenv("KILIX_RTSP_FFPROBE", "tests/http_fixture.sh", 1);
+    CHECK(krtsp_run_ffprobe(url, true, output, sizeof(output), 2000) == 0);
+    f = fopen(marker, "r");
+    CHECK(f && fgets(path, sizeof(path), f));
+    fclose(f);
+    path[strcspn(path, "\n")] = '\0';
+    CHECK(strcmp(path, "anonymous") == 0);
+    CHECK(unlink(marker) == 0);
+    krtsp_source_options_init(&opts);
+    opts.width = opts.height = 4;
+    opts.ffmpeg_path = "tests/http_fixture.sh";
+    opts.max_consecutive_failures = 1;
+    CHECK(krtsp_source_start(&source, url, &opts));
+    for (int i = 0; i < 100 && access(marker, F_OK); i++) usleep(20000);
+    krtsp_source_stop(source);
+    f = fopen(marker, "r");
+    CHECK(f && fgets(path, sizeof(path), f));
+    fclose(f);
+    path[strcspn(path, "\n")] = '\0';
+    CHECK(strcmp(path, "anonymous") == 0);
+    unlink(marker);
+    unsetenv("PRIVATE_INPUT_MARKER");
+    return true;
+}
+
 static bool test_invalid_inputs(void)
 {
     char output[8];
@@ -218,6 +258,7 @@ int main(void)
         {"output limit does not deadlock", test_output_limit_does_not_deadlock},
         {"exit status is preserved", test_exit_status_is_preserved},
         {"arguments are literal", test_arguments_are_literal},
+        {"private HTTP inputs", test_private_http},
         {"invalid inputs", test_invalid_inputs}
     };
     size_t passed = 0u;
