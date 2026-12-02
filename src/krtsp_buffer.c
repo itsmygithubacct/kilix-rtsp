@@ -11,6 +11,7 @@
 #define _XOPEN_SOURCE 700
 
 #include "kilix_rtsp.h"
+#include "krtsp_segments_internal.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -259,11 +260,17 @@ static krtsp_segment *scan_all(const char *dir, size_t *count)
     size_t used = 0u;
     size_t room = 0u;
 
-    *count = 0u;
+    *count = SIZE_MAX;
     if (handle == NULL) {
         return NULL;
     }
-    while ((entry = readdir(handle)) != NULL) {
+    for (;;) {
+        errno = 0;
+        entry = readdir(handle);
+        if (!entry) {
+            if (errno) { free(found); closedir(handle); return NULL; }
+            break;
+        }
         krtsp_segment segment;
         char path[PATH_MAX];
         struct stat info;
@@ -287,7 +294,9 @@ static krtsp_segment *scan_all(const char *dir, size_t *count)
             krtsp_segment *grown = realloc(found, bigger * sizeof(*found));
 
             if (grown == NULL) {
-                break;
+                free(found);
+                closedir(handle);
+                return NULL;
             }
             found = grown;
             room = bigger;
@@ -323,22 +332,18 @@ size_t krtsp_segments_scan(const char *dir, krtsp_segment *out,
     return count;
 }
 
-size_t krtsp_segments_prune(
-    const char *dir, const krtsp_buffer_plan *plan, time_t now,
-    size_t keep_newest)
+krtsp_segment *krtsp_refresh_segments(const char *dir, const krtsp_buffer_plan *plan,
+                                      time_t now, size_t keep_newest, size_t *kept,
+                                      uint64_t *bytes, size_t *removed)
 {
     size_t count = 0u;
-    size_t removed = 0u;
     uint64_t total = 0u;
-    krtsp_segment *all;
-
-    if (dir == NULL || plan == NULL || !plan->enabled) {
-        return 0u;
-    }
-    all = scan_all(dir, &count);
-    if (all == NULL) {
-        return 0u;
-    }
+    krtsp_segment *all = scan_all(dir, &count);
+    *kept = count;
+    *bytes = 0u;
+    *removed = 0u;
+    if (!all) return NULL;
+    *kept = 0u;
     for (size_t index = 0u; index < count; ++index) {
         total += all[index].bytes;
     }
@@ -350,23 +355,32 @@ size_t krtsp_segments_prune(
         uint64_t allowed = deficit < total ? total - deficit : 0;
         if (allowed < limit) limit = allowed;
     }
-    for (size_t index = 0u; index + keep_newest < count; ++index) {
+    for (size_t index = 0u; index < count; ++index) {
         bool too_big = total > limit;
         bool too_old = plan->max_seconds != 0u && now > all[index].start &&
                        (uint64_t)(now - all[index].start) > plan->max_seconds;
         char path[PATH_MAX];
 
-        if (!too_big && !too_old) {
-            break;   /* oldest first: nothing later is older or larger */
-        }
-        if (snprintf(path, sizeof(path), "%s/%s", dir, all[index].name) <
-                (int)sizeof(path) &&
+        if (count - index > keep_newest && (too_big || too_old) &&
+            snprintf(path, sizeof(path), "%s/%s", dir, all[index].name) < (int)sizeof(path) &&
             unlink(path) == 0) {
             total -= all[index].bytes;
-            ++removed;
+            ++*removed;
+        } else {
+            all[(*kept)++] = all[index];
         }
     }
-    free(all);
+    *bytes = total;
+    return all;
+}
+
+size_t krtsp_segments_prune(const char *dir, const krtsp_buffer_plan *plan,
+                            time_t now, size_t keep_newest)
+{
+    size_t count, removed;
+    uint64_t bytes;
+    if (!dir || !plan || !plan->enabled) return 0;
+    free(krtsp_refresh_segments(dir, plan, now, keep_newest, &count, &bytes, &removed));
     return removed;
 }
 
