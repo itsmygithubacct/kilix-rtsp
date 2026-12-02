@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statvfs.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -276,6 +277,44 @@ static bool test_prune_by_bytes_keeps_the_live_edge(void)
     return true;
 }
 
+static bool disk_pressure;
+int __real_statvfs(const char *, struct statvfs *);
+int __wrap_statvfs(const char *, struct statvfs *);
+int __wrap_statvfs(const char *path, struct statvfs *result)
+{
+    int rc = __real_statvfs(path, result);
+    if (!rc && disk_pressure && !strcmp(path, scratch)) result->f_bavail = 0;
+    return rc;
+}
+
+static bool test_changed_free_space(void)
+{
+    krtsp_buffer_plan plan = {true, UINT64_MAX, 0, 0, false};
+    krtsp_buffer_spec spec;
+    uint64_t available, total;
+    CHECK(make_scratch());
+    CHECK(put("2026-09-25_10.00.00.mkv", 8192));
+    CHECK(put("2026-09-25_10.00.10.mkv", 8192));
+    CHECK(krtsp_buffer_disk(scratch, &available, &total));
+    /* Simulate another writer consuming the headroom after planning. */
+    plan.reserve_bytes = available / 10;
+    disk_pressure = true;
+    size_t pruned = krtsp_segments_prune(scratch, &plan, 0, 1);
+    disk_pressure = false;
+    CHECK(pruned == 1);
+    CHECK(krtsp_buffer_parse("0.5s", &spec) && spec.amount == 1);
+    krtsp_buffer_plan_make(&spec, 10u * GIB, 20u * GIB, &plan);
+    CHECK(plan.enabled && plan.max_seconds == 1);
+    CHECK(put("2026-09-25_10.00.20.mkv", 8192));
+    krtsp_segment found[2];
+    CHECK(krtsp_segments_scan(scratch, found, 2) == 2);
+    CHECK(krtsp_segments_prune(scratch, &plan, found[1].start, 1) == 1);
+    CHECK(krtsp_segments_scan(scratch, found, 2) == 1);
+    CHECK(!strcmp(found[0].name, "2026-09-25_10.00.20.mkv"));
+    clear_scratch();
+    return true;
+}
+
 static time_t start_of(const char *name)
 {
     krtsp_segment found[8];
@@ -448,6 +487,7 @@ int
 main(void)
 {
     static const test_case tests[] = {
+        {"changed free space", test_changed_free_space},
         {"parse accepts sizes and durations",
          test_parse_accepts_sizes_and_durations},
         {"parse refuses the ambiguous and the absurd",

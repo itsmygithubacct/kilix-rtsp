@@ -1071,6 +1071,31 @@ int krtsp_view_run(const char *url, const char *label,
         if (view.buffering && now_ms - view.scanned_at >= 1000) {
             view.scanned_at = now_ms;
             rescan(&view, now);
+            uint64_t available, disk_size;
+            if (krtsp_buffer_disk(view.buffer_dir, &available, &disk_size) &&
+                available <= view.plan.reserve_bytes) {
+                /* Even the protected live edge no longer fits. Stop the
+                 * segment writer before releasing its files; keep the view. */
+                krtsp_source_stop(source);
+                source = NULL;
+                stop_replay(&view);
+                krtsp_history_init(&view.history);
+                view.frozen_valid = false;
+                krtsp_buffer_dir_remove(view.buffer_dir);
+                view.buffer_dir[0] = '\0';
+                view.buffering = false;
+                view.segment_count = 0;
+                view.buffer_bytes = 0;
+                source_options.roles = KRTSP_ROLE_DECODE;
+                source_options.record_dir = NULL;
+                if (!krtsp_source_start(&source, url, &source_options)) {
+                    exit_code = 1;
+                    break;
+                }
+                last_sequence = UINT64_MAX;
+                overlay_dirty = true;
+                set_notice(&view, now_ms, "history stopped to preserve disk space");
+            }
             if (krtsp_history_clamp(&view.history, now,
                                     oldest_start(&view))) {
                 view.replay_dirty = true;
