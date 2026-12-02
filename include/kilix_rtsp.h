@@ -307,7 +307,7 @@ bool krtsp_write_input_file(const krtsp_args_request *request,
  * program's flat POSIX shm namespace and makes leaked objects
  * identifiable in /dev/shm. */
 #define KRTSP_FRAME_NAME_PREFIX "/kilix-rtsp-"
-#define KRTSP_FRAME_NAME_MAX 96
+#define KRTSP_FRAME_NAME_MAX 160
 
 typedef struct krtsp_frame krtsp_frame;
 
