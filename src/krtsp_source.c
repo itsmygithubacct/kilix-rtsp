@@ -702,7 +702,7 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
         /* Refuse rather than fall back to argv: a camera that cannot be
          * opened privately is an outage the supervisor retries, while a
          * fallback is a password published to every local account. */
-        input_fd = krtsp_open_input(&request);
+        input_fd = krtsp_open_input(&request, true);
         if (input_fd < 0) {
             return -1;
         }

@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include "kilix_rtsp.h"
 
-int krtsp_open_input(const krtsp_args_request *request)
+int krtsp_open_input(const krtsp_args_request *request, bool tcp)
     __attribute__((visibility("hidden")));
 
 /* Internal subprocess result codes.  Non-negative values are ordinary child
