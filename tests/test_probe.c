@@ -213,15 +213,21 @@ static bool test_private_http(void)
     opts.width = opts.height = 4;
     opts.ffmpeg_path = "tests/http_fixture.sh";
     opts.max_consecutive_failures = 1;
-    CHECK(krtsp_source_start(&source, url, &opts));
-    for (int i = 0; i < 100 && access(marker, F_OK); i++) usleep(20000);
-    krtsp_source_stop(source);
-    f = fopen(marker, "r");
-    CHECK(f && fgets(path, sizeof(path), f));
-    fclose(f);
-    path[strcspn(path, "\n")] = '\0';
-    CHECK(strcmp(path, "anonymous") == 0);
-    unlink(marker);
+    char record_dir[] = "/tmp/krtsp-record-http-XXXXXX";
+    CHECK(mkdtemp(record_dir));
+    for (int recording = 0; recording < 2; ++recording) {
+        opts.roles = recording ? KRTSP_ROLE_RECORD : KRTSP_ROLE_DECODE;
+        opts.record_dir = recording ? record_dir : NULL;
+        CHECK(krtsp_source_start(&source, url, &opts));
+        for (int i = 0; i < 100 && access(marker, F_OK); i++) usleep(20000);
+        krtsp_source_stop(source);
+        f = fopen(marker, "r");
+        CHECK(f && fgets(path, sizeof(path), f));
+        fclose(f);
+        CHECK(strcmp(path, "anonymous\n") == 0);
+        CHECK(unlink(marker) == 0);
+    }
+    CHECK(rmdir(record_dir) == 0);
     unsetenv("PRIVATE_INPUT_MARKER");
     return true;
 }

@@ -48,6 +48,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -551,6 +554,85 @@ static bool start_stderr_relay(int *err_fd)
     return true;
 }
 
+#ifdef __linux__
+/* posix_spawn has no parent-death attribute. Resolve the executable before
+ * fork, so the child only performs descriptor, signal and exec operations. */
+static bool executable_path(const char *program, char path[PATH_MAX])
+{
+    if (strchr(program, '/'))
+        return snprintf(path, PATH_MAX, "%s", program) < PATH_MAX;
+    const char *search = getenv("PATH");
+    if (!search) search = "/bin:/usr/bin";
+    for (;;) {
+        const char *separator = strchr(search, ':');
+        size_t n = separator ? (size_t)(separator - search) : strlen(search);
+        struct stat info;
+        if (n < PATH_MAX &&
+            snprintf(path, PATH_MAX, "%.*s%s%s", (int)n, search, n ? "/" : "", program) < PATH_MAX &&
+            stat(path, &info) == 0 && S_ISREG(info.st_mode) && access(path, X_OK) == 0)
+            return true;
+        if (!separator) break;
+        search = separator + 1;
+    }
+    return false;
+}
+
+static pid_t spawn_recording(const char *program, char *const argv[], int input,
+                             int output, int errors)
+{
+    char path[PATH_MAX];
+    int fds[2], nullfd;
+    sigset_t blocked, previous, empty;
+    struct sigaction reset = {.sa_handler = SIG_DFL};
+    const int signals[] = {SIGPIPE, SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+    pid_t parent = getpid(), child;
+
+    if (!executable_path(program, path) || !pipe_cloexec(fds)) return -1;
+    nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (nullfd < 0 || !move_above_stdio(&nullfd) ||
+        !move_above_stdio(&fds[0]) || !move_above_stdio(&fds[1])) goto fail;
+    sigfillset(&blocked);
+    sigemptyset(&empty);
+    sigemptyset(&reset.sa_mask);
+    if (pthread_sigmask(SIG_SETMASK, &blocked, &previous) != 0) goto fail;
+    child = fork();
+    if (child == 0) {
+        close(fds[0]);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == parent &&
+            dup2(input >= 0 ? input : nullfd, STDIN_FILENO) >= 0 &&
+            dup2(output < 0 ? nullfd : output, STDOUT_FILENO) >= 0 &&
+            dup2(errors, STDERR_FILENO) >= 0) {
+            for (size_t i = 0; i < sizeof(signals)/sizeof(signals[0]); i++)
+                if (sigaction(signals[i], &reset, NULL) != 0) goto child_failure;
+            if (sigprocmask(SIG_SETMASK, &empty, NULL) == 0)
+                execve(path, argv, environ);
+        }
+child_failure:
+        (void)!write(fds[1], "!", 1);
+        _exit(127);
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    close(nullfd);
+    close(fds[1]);
+    if (child > 0) {
+        char error;
+        ssize_t got;
+        do { got = read(fds[0], &error, 1); } while (got < 0 && errno == EINTR);
+        if (got != 0) {
+            while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+            child = -1;
+        }
+    }
+    close(fds[0]);
+    return child;
+fail:
+    if (nullfd >= 0) close(nullfd);
+    close(fds[0]);
+    close(fds[1]);
+    return -1;
+}
+#endif
+
 static pid_t spawn_child(krtsp_source *source, int *read_fd)
 {
     char *argv[KRTSP_ARGV_MAX];
@@ -598,6 +680,19 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
         (void)close(err_fd);
         err_fd = open_log_fd(NULL);
     }
+#ifdef __linux__
+    if (err_fd >= 0 && (source->roles & (unsigned)KRTSP_ROLE_RECORD)) {
+        pid = spawn_recording(source->ffmpeg, argv, input_fd, fds[1], err_fd);
+        if (pid < 0) goto fail;
+        if (input_fd >= 0) close(input_fd);
+        close(err_fd);
+        if (decode) {
+            close(fds[1]);
+            *read_fd = fds[0];
+        }
+        return pid;
+    }
+#endif
     if (err_fd < 0 || posix_spawn_file_actions_init(&actions) != 0) {
         goto fail;
     }
