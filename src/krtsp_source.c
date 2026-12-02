@@ -51,6 +51,7 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -448,17 +449,6 @@ static int open_log_fd(const char *path)
     int fd = -1;
 
     if (path != NULL) {
-        struct stat info;
-
-        /* One generation kept: a camera that warns on every packet fills
-         * a disk through this file long before anyone reads it. */
-        if (stat(path, &info) == 0 && info.st_size > KRTSP_LOG_ROTATE_BYTES) {
-            char old[4096];
-
-            if (snprintf(old, sizeof(old), "%s.1", path) < (int)sizeof(old)) {
-                (void)rename(path, old);
-            }
-        }
         fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     }
     if (fd < 0) {
@@ -474,7 +464,58 @@ static int open_log_fd(const char *path)
 typedef struct stderr_relay {
     int in;
     int out;
+    char *path;
 } stderr_relay;
+
+static void append_line(int fd, const char *line, size_t length)
+{
+    size_t done = 0;
+    while (done < length) {
+        ssize_t step = write(fd, line + done, length - done);
+        if (step < 0 && errno == EINTR) continue;
+        if (step <= 0) break;
+        done += (size_t)step;
+    }
+}
+
+/* Writers sharing a path synchronize on the active inode, then verify it
+ * still owns the name. A writer left on the old generation reopens it. */
+static void log_line(stderr_relay *relay, const char *line)
+{
+    size_t length = strlen(line);
+    for (int retry = 0; retry < 4; retry++) {
+        struct stat current, named;
+        if (fstat(relay->out, &current) != 0) return;
+        if (!S_ISREG(current.st_mode)) {
+            append_line(relay->out, line, length);
+            return;
+        }
+        if (flock(relay->out, LOCK_EX) != 0) return;
+        if (fstat(relay->out, &current) != 0) {
+            (void)flock(relay->out, LOCK_UN);
+            return;
+        }
+        if (stat(relay->path, &named) == 0 &&
+            named.st_dev == current.st_dev && named.st_ino == current.st_ino) {
+            if (current.st_size <= KRTSP_LOG_ROTATE_BYTES - (off_t)length) {
+                append_line(relay->out, line, length);
+                (void)flock(relay->out, LOCK_UN);
+                return;
+            }
+            char old[PATH_MAX];
+            if (snprintf(old, sizeof(old), "%s.1", relay->path) >= (int)sizeof(old) ||
+                rename(relay->path, old) != 0) {
+                (void)flock(relay->out, LOCK_UN);
+                return;
+            }
+        }
+        (void)flock(relay->out, LOCK_UN);
+        int replacement = open_log_fd(relay->path);
+        if (replacement < 0) return;
+        close(relay->out);
+        relay->out = replacement;
+    }
+}
 
 /* Copies a child's stderr to the log one line at a time with passwords
  * masked.  Owns both descriptors and ends at EOF, when the child exits. */
@@ -496,7 +537,7 @@ static void *relay_stderr(void *argument)
             if (c == '\n') {
                 line[used] = '\0';
                 if (!discard && krtsp_redact_text(line, safe, sizeof(safe)))
-                    (void)!write(relay->out, safe, strlen(safe));
+                    log_line(relay, safe);
                 used = 0u;
                 discard = false;
             }
@@ -505,17 +546,18 @@ static void *relay_stderr(void *argument)
     if (!discard && used) {
         line[used] = '\0';
         if (krtsp_redact_text(line, safe, sizeof(safe)))
-            (void)!write(relay->out, safe, strlen(safe));
+            log_line(relay, safe);
     }
     (void)close(relay->in);
     (void)close(relay->out);
+    free(relay->path);
     free(relay);
     return NULL;
 }
 
 /* Replace *err_fd with the write end of a pipe whose reader masks
  * passwords.  The caller owns the original descriptor on failure. */
-static bool start_stderr_relay(int *err_fd)
+static bool start_stderr_relay(int *err_fd, const char *path)
 {
     int fds[2];
     stderr_relay *relay;
@@ -526,10 +568,12 @@ static bool start_stderr_relay(int *err_fd)
     if (!pipe_cloexec(fds)) {
         return false;
     }
-    relay = malloc(sizeof(*relay));
+    relay = calloc(1u, sizeof(*relay));
+    if (relay) relay->path = strdup(path);
     write_end = fcntl(fds[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-    if (relay == NULL || write_end < 0 ||
+    if (relay == NULL || !relay->path || write_end < 0 ||
         pthread_attr_init(&attributes) != 0) {
+        if (relay) free(relay->path);
         free(relay);
         if (write_end >= 0) {
             (void)close(write_end);
@@ -546,6 +590,7 @@ static bool start_stderr_relay(int *err_fd)
         (void)pthread_attr_destroy(&attributes);
         (void)close(fds[0]);
         (void)close(write_end);
+        if (relay) free(relay->path);
         free(relay);
         return false;
     }
@@ -676,7 +721,7 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
     }
     err_fd = open_log_fd(source->options.log_path);
     if (err_fd >= 0 && source->options.log_path != NULL &&
-        !start_stderr_relay(&err_fd)) {
+        !start_stderr_relay(&err_fd, source->options.log_path)) {
         (void)close(err_fd);
         err_fd = open_log_fd(NULL);
     }

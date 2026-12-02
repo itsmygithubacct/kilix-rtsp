@@ -257,6 +257,13 @@ int main(int argc, char **argv)
         fputs("public diagnostic\n", stderr);
         return 1;
     }
+    if (strcmp(mode, "noisy") == 0) {
+        char line[1024];
+        memset(line, 'x', sizeof(line));
+        line[sizeof(line)-1] = '\n';
+        for (int i = 0; i < 17000; i++) fwrite(line, 1, sizeof(line), stderr);
+        fflush(stderr);
+    }
     if (strcmp(mode, "startfail") == 0) {
         (void)fprintf(stderr, "fake-ffmpeg: refusing to start\n");
         return 1;
