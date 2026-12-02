@@ -114,4 +114,22 @@ KILIX_RTSP_FFPROBE="$scratch/check-input" "$binary" probe cam1 --config "$scratc
     >"$scratch/stdout" 2>"$scratch/stderr"
 grep -q 'codec_type=video' "$scratch/stdout"
 
+cat > "$scratch/transport" <<'SH'
+#!/bin/sh
+for input do :; done
+test "$input" = /dev/stdin || exit 2
+test "$(stat -Lc %h "$input")" = 0 || exit 2
+if grep -q '^option rtsp_transport tcp$' "$input"; then
+    echo tcp >> "$TRANSPORT_LOG"
+    exit 1
+fi
+echo default >> "$TRANSPORT_LOG"
+printf 'codec_type=video\nwidth=64\npix_fmt=yuv420p\n'
+SH
+chmod 700 "$scratch/transport"
+export TRANSPORT_LOG="$scratch/attempts"
+expect_status 0 "private transport fallback" env KILIX_RTSP_FFPROBE="$scratch/transport" \
+    "$binary" probe 'rtsp://cam1@example.invalid/live'
+test "$(cat "$TRANSPORT_LOG")" = "$(printf 'tcp\ndefault')"
+
 printf 'ok cli validation and probe\n'

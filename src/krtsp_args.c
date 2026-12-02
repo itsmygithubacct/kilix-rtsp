@@ -654,7 +654,7 @@ static bool quote_concat(const char *text, char *out, size_t capacity)
     return true;
 }
 
-static bool format_input(const krtsp_args_request *request, char *body, size_t size)
+static bool format_input(const krtsp_args_request *request, bool tcp, char *body, size_t size)
 {
     char escaped[KRTSP_ARGV_STORAGE_MAX];
     char quoted[KRTSP_ARGV_STORAGE_MAX * 2];
@@ -673,7 +673,7 @@ static bool format_input(const krtsp_args_request *request, char *body, size_t s
                        "option %s 10000000\n",
                        quoted, KILIX_RTSP_VERSION_MAJOR,
                        KILIX_RTSP_VERSION_MINOR, KILIX_RTSP_VERSION_PATCH,
-                       is_rtsp_url(request->url) ? "option rtsp_transport tcp\n" : "",
+                       tcp && is_rtsp_url(request->url) ? "option rtsp_transport tcp\n" : "",
                        is_http_url(request->url) ? "rw_timeout" :
                        request->legacy_timeout_flag ? "stimeout" : "timeout");
     return printed >= 0 && (size_t)printed < size;
@@ -700,13 +700,13 @@ static bool write_input(int fd, const char *body)
 
 /* Unlink the empty file before writing any credentials. Only the owning
  * process and its explicitly selected child retain a descriptor. */
-int krtsp_open_input(const krtsp_args_request *request)
+int krtsp_open_input(const krtsp_args_request *request, bool tcp)
 {
     char body[KRTSP_ARGV_STORAGE_MAX * 3];
     char temporary[] = "/tmp/krtsp-input-XXXXXX";
     int fd;
 
-    if (!format_input(request, body, sizeof(body))) return -1;
+    if (!format_input(request, tcp, body, sizeof(body))) return -1;
     fd = mkostemp(temporary, O_CLOEXEC);
     if (fd < 0) return -1;
     if (unlink(temporary) != 0 || !write_input(fd, body) ||
@@ -730,7 +730,7 @@ bool krtsp_write_input_file(const krtsp_args_request *request,
     int printed;
     int fd;
 
-    if (path == NULL || !format_input(request, body, sizeof(body))) return false;
+    if (path == NULL || !format_input(request, true, body, sizeof(body))) return false;
     printed = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
     if (printed < 0 || (size_t)printed >= sizeof(temporary)) {
         return false;

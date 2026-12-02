@@ -38,7 +38,7 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
 
         krtsp_args_request_init(&request);
         request.url = url;
-        input_fd = krtsp_open_input(&request);
+        input_fd = krtsp_open_input(&request, force_tcp);
         if (input_fd < 0) return KRTSP_EXEC_ERROR;
         argv[at++] = (char *)"-f";
         argv[at++] = (char *)"concat";
