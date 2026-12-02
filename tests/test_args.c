@@ -97,6 +97,8 @@ test_defaults(void)
     CHECK(has_pair(count, "-flags", "low_delay"));
     CHECK(!has_arg(count, "-use_wallclock_as_timestamps"));
 
+    CHECK(has_pair(count, "-filter_threads", "1"));
+    CHECK(has_pair(count, "-threads:v", "1"));
     /* The consumer is a framebuffer presenter, not a detector. */
     CHECK(has_pair(count, "-f", "rawvideo"));
     CHECK(has_pair(count, "-pix_fmt", "rgba"));

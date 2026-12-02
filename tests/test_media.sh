@@ -19,3 +19,11 @@ if command -v ffprobe >/dev/null; then
     ffprobe -v error -select_streams v:0 -show_packets -show_entries packet=dts \
         -of csv=p=0 "$dir"/rec/*.mkv | awk 'NR == 1 && $1 != 0 {exit 1} NR > 1 && $1 < last {exit 1} {last=$1} END {if (!NR) exit 1}'
 fi
+"$fixture" "$dir/input.mkv" > "$dir/cam1" &
+first=$!
+"$fixture" "$dir/input.mkv" > "$dir/cam2" &
+second=$!
+wait "$first"
+wait "$second"
+cmp "$dir/cam1" "$dir/live"
+cmp "$dir/cam2" "$dir/live"
