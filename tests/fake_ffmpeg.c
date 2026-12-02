@@ -45,13 +45,24 @@
  *                                 descriptor N, ahead of the frame
  *   FAKE_FFMPEG_PTS_US            comma-separated pts for those lines;
  *                                 frames past the list continue 40 ms apart
+ *   FAKE_FFMPEG_RTSP_OPTIONS      when set, first send one RTSP OPTIONS
+ *                                 request to the plain rtsp:// input (from
+ *                                 -i or its ffconcat manifest on stdin) and
+ *                                 append the reply's status line to
+ *                                 FAKE_FFMPEG_LOG, then carry on as the
+ *                                 mode says.  An rtsps:// input is logged
+ *                                 as "tls-input" and fails: this stand-in
+ *                                 speaks no TLS, which is the point
  *
  * Each frame is filled with a single byte that increments per frame, so a
  * reader can detect both torn frames and lost ones.
  */
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/in.h>
 #include <stdbool.h>
+#include <sys/socket.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -129,6 +140,121 @@ static void log_probe(const char *kind)
             (void)fclose(log);
         }
     }
+}
+
+/* The input URL: the -i operand, or the file line of a manifest read from
+ * stdin.  Quoting is the ffconcat single-quote form. */
+static bool input_url(int argc, char **argv, char *out, size_t capacity)
+{
+    const char *operand = NULL;
+    char manifest[4096];
+    size_t used = 0u;
+
+    for (int index = 1; index + 1 < argc; ++index) {
+        if (strcmp(argv[index], "-i") == 0) {
+            operand = argv[index + 1];
+        }
+    }
+    if (operand == NULL && argc > 1) {
+        operand = argv[argc - 1];          /* ffprobe: the last operand */
+    }
+    if (operand == NULL) {
+        return false;
+    }
+    if (strcmp(operand, "/dev/stdin") != 0) {
+        return snprintf(out, capacity, "%s", operand) < (int)capacity;
+    }
+    for (;;) {
+        ssize_t got = read(STDIN_FILENO, manifest + used,
+                           sizeof(manifest) - 1u - used);
+
+        if (got <= 0) break;
+        used += (size_t)got;
+    }
+    manifest[used] = '\0';
+    {
+        const char *line = strstr(manifest, "\nfile '");
+        size_t length = 0u;
+
+        if (line == NULL) return false;
+        for (line += 7; *line != '\0' && *line != '\n'; ++line) {
+            if (strncmp(line, "'\\''", 4u) == 0) {
+                if (length + 1u >= capacity) return false;
+                out[length++] = '\'';
+                line += 3;
+            } else if (*line != '\'') {
+                if (length + 1u >= capacity) return false;
+                out[length++] = *line;
+            }
+        }
+        out[length] = '\0';
+    }
+    return true;
+}
+
+/* Send OPTIONS to rtsp://[userinfo@]127.0.0.1:PORT/... and log the
+ * status line of the answer. */
+static bool rtsp_options(int argc, char **argv, const char *log_path)
+{
+    char url[2048];
+    char reply[512];
+    const char *line = "noreply";
+    FILE *log;
+    int fd = -1;
+
+    if (!input_url(argc, argv, url, sizeof(url))) {
+        line = "noinput";
+    } else if (strncmp(url, "rtsps://", 8u) == 0) {
+        line = "tls-input";
+    } else if (strncmp(url, "rtsp://", 7u) == 0) {
+        const char *authority = url + 7;
+        const char *end = authority + strcspn(authority, "/?#");
+        const char *host = authority;
+        const char *colon;
+        struct sockaddr_in address;
+
+        for (const char *scan = authority; scan < end; ++scan) {
+            if (*scan == '@') host = scan + 1;
+        }
+        colon = memchr(host, ':', (size_t)(end - host));
+        memset(&address, 0, sizeof(address));
+        address.sin_family = AF_INET;
+        address.sin_port = htons((unsigned short)atoi(colon ? colon + 1 : "554"));
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0 &&
+            connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0) {
+            char request[2300];
+            size_t got = 0u;
+            int length = snprintf(request, sizeof(request),
+                                  "OPTIONS %s RTSP/1.0\r\nCSeq: 1\r\n\r\n",
+                                  url);
+
+            if (length > 0 && write(fd, request, (size_t)length) == length) {
+                while (got + 1u < sizeof(reply)) {
+                    ssize_t step = read(fd, reply + got,
+                                        sizeof(reply) - 1u - got);
+
+                    if (step <= 0) break;
+                    got += (size_t)step;
+                    reply[got] = '\0';
+                    if (strstr(reply, "\r\n\r\n") != NULL) break;
+                }
+                reply[got] = '\0';
+                if (got > 0u) {
+                    reply[strcspn(reply, "\r\n")] = '\0';
+                    line = reply;
+                }
+            }
+        }
+        if (fd >= 0) (void)close(fd);
+    }
+    log = log_path != NULL ? fopen(log_path, "a") : NULL;
+    if (log != NULL) {
+        (void)fprintf(log, "rtsp %s\n", line);
+        (void)fclose(log);
+    }
+    return strcmp(line, "tls-input") != 0;
 }
 
 int main(int argc, char **argv)
@@ -273,6 +399,10 @@ int main(int argc, char **argv)
         }
     }
 
+    if (getenv("FAKE_FFMPEG_RTSP_OPTIONS") != NULL &&
+        !rtsp_options(argc, argv, log_path)) {
+        return 1;
+    }
     if (strcmp(mode, "diagnostic") == 0) {
         for (int i = 0; i < 4075; i++) fputc(' ', stderr);
         fprintf(stderr, "https://cam1:%s@example.invalid/test\n", "fixture-private");

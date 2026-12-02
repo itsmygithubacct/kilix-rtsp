@@ -433,6 +433,151 @@ test_url_with_equals_survives(void)
     return true;
 }
 
+#define PIN_A "sha256:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:" \
+              "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
+
+static bool
+test_tls_settings(void)
+{
+    krtsp_config *config = NULL;
+    char error[256];
+    const krtsp_camera *camera;
+    krtsp_tls_policy policy;
+
+    CHECK(write_config("tls.conf",
+        "[camera \"plain\"]\n"
+        "main = rtsps://u:p@cam1.example.invalid/1\n"
+        "\n"
+        "[camera \"private-ca\"]\n"
+        "main = rtsps://u:p@cam2.example.invalid:8322/1\n"
+        "tls = verify\n"
+        "tls_ca = /tmp/camera-ca.pem\n"
+        "\n"
+        "[camera \"pinned\"]\n"
+        "sub = rtsps://u:p@cam3.example.invalid/2\n"
+        "tls_pin = " PIN_A "\n"
+        "\n"
+        "[camera \"legacy\"]\n"
+        "main = rtsps://u:p@cam4.example.invalid/1\n"
+        "tls = insecure\n", 0600));
+    CHECK(krtsp_config_load(&config, temp_path("tls.conf"), error,
+                            sizeof(error)));
+    camera = krtsp_config_find(config, "plain");
+    CHECK(camera != NULL && camera->tls.mode == KRTSP_TLS_VERIFY &&
+          camera->tls.ca_file[0] == '\0');
+    camera = krtsp_config_find(config, "private-ca");
+    CHECK(camera != NULL && camera->tls.mode == KRTSP_TLS_VERIFY &&
+          strcmp(camera->tls.ca_file, "/tmp/camera-ca.pem") == 0);
+    camera = krtsp_config_find(config, "pinned");
+    CHECK(camera != NULL && camera->tls.mode == KRTSP_TLS_PIN &&
+          camera->tls.pin_sha256[0] == 0x00u &&
+          camera->tls.pin_sha256[31] == 0xFFu);
+    camera = krtsp_config_find(config, "legacy");
+    CHECK(camera != NULL && camera->tls.mode == KRTSP_TLS_INSECURE);
+    krtsp_config_free(config);
+
+    /* Loading recorded the endpoints: a stream started from a URL alone
+     * gets its camera's policy, wherever the URL came from. */
+    krtsp_tls_policy_for_url("rtsps://other:creds@CAM3.example.invalid:322/x",
+                             &policy);
+    CHECK(policy.mode == KRTSP_TLS_PIN && policy.pin_sha256[10] == 0xAAu);
+    krtsp_tls_policy_for_url("rtsps://cam2.example.invalid:8322/y", &policy);
+    CHECK(strcmp(policy.ca_file, "/tmp/camera-ca.pem") == 0);
+    /* A different port is a different endpoint. */
+    krtsp_tls_policy_for_url("rtsps://cam2.example.invalid/y", &policy);
+    CHECK(policy.mode == KRTSP_TLS_VERIFY && policy.ca_file[0] == '\0');
+    krtsp_tls_policy_for_url("rtsps://cam4.example.invalid/1", &policy);
+    CHECK(policy.mode == KRTSP_TLS_INSECURE);
+    /* Unknown endpoints are checked against the system store. */
+    krtsp_tls_policy_for_url("rtsps://unknown.example.invalid/1", &policy);
+    CHECK(policy.mode == KRTSP_TLS_VERIFY && policy.ca_file[0] == '\0');
+
+    /* A later load replaces the record, including dropping an opt-out. */
+    CHECK(write_config("tls2.conf",
+        "[camera \"legacy\"]\n"
+        "main = rtsps://u:p@cam4.example.invalid/1\n", 0600));
+    CHECK(krtsp_config_load(&config, temp_path("tls2.conf"), error,
+                            sizeof(error)));
+    krtsp_config_free(config);
+    krtsp_tls_policy_for_url("rtsps://cam4.example.invalid/1", &policy);
+    CHECK(policy.mode == KRTSP_TLS_VERIFY);
+    krtsp_tls_policy_for_url("rtsps://cam3.example.invalid/2", &policy);
+    CHECK(policy.mode == KRTSP_TLS_VERIFY);
+
+    CHECK(load_fails("tls-bad-mode.conf",
+        "[camera \"c\"]\nmain = rtsps://h.example.invalid/1\ntls = off\n",
+        "tls must be verify, pin or insecure"));
+    CHECK(load_fails("tls-pin-missing.conf",
+        "[camera \"c\"]\nmain = rtsps://h.example.invalid/1\ntls = pin\n",
+        "tls = pin needs tls_pin"));
+    CHECK(load_fails("tls-pin-conflict.conf",
+        "[camera \"c\"]\nmain = rtsps://h.example.invalid/1\n"
+        "tls = insecure\ntls_pin = " PIN_A "\n",
+        "tls_pin needs tls = pin"));
+    CHECK(load_fails("tls-pin-short.conf",
+        "[camera \"c\"]\nmain = rtsps://h.example.invalid/1\n"
+        "tls_pin = sha256:00:11\n", "tls_pin must be a SHA-256"));
+    CHECK(load_fails("tls-ca-relative.conf",
+        "[camera \"c\"]\nmain = rtsps://h.example.invalid/1\n"
+        "tls_ca = ca.pem\n", "tls_ca must be an absolute path"));
+    CHECK(load_fails("tls-ca-pin.conf",
+        "[camera \"c\"]\nmain = rtsps://h.example.invalid/1\n"
+        "tls_ca = /tmp/ca.pem\ntls_pin = " PIN_A "\n",
+        "tls_ca applies only to tls = verify"));
+    CHECK(load_fails("tls-duplicate.conf",
+        "[camera \"c\"]\nmain = rtsps://h.example.invalid/1\n"
+        "tls = verify\ntls = insecure\n", "duplicate tls"));
+    CHECK(load_fails("tls-https-pin.conf",
+        "[camera \"c\"]\nmain = https://h.example.invalid/1\n"
+        "tls_pin = " PIN_A "\n", "tls_pin applies to rtsps://"));
+    /* Two channels of one recorder share its certificate. */
+    CHECK(load_fails("tls-endpoint.conf",
+        "[camera \"a\"]\nmain = rtsps://nvr.example.invalid/ch1\n"
+        "tls = insecure\n"
+        "[camera \"b\"]\nmain = rtsps://NVR.example.invalid:322/ch2\n",
+        "cameras 'a' and 'b' share a TLS endpoint"));
+    CHECK(write_config("tls-shared.conf",
+        "[camera \"a\"]\nmain = rtsps://nvr.example.invalid/ch1\n"
+        "tls_pin = " PIN_A "\n"
+        "[camera \"b\"]\nmain = rtsps://nvr.example.invalid/ch2\n"
+        "tls_pin = " PIN_A "\n", 0600));
+    CHECK(krtsp_config_load(&config, temp_path("tls-shared.conf"), error,
+                            sizeof(error)));
+    krtsp_config_free(config);
+
+    /* With nothing loaded for an endpoint, the default configuration is
+     * consulted - without creating the state directory to look. */
+    {
+        char home[640];
+        char directory[700];
+        char path[720];
+        FILE *file;
+        struct stat info;
+
+        CHECK(snprintf(home, sizeof(home), "%s/lookup-home", scratch_dir) > 0);
+        (void)setenv("KILIX_RTSP_HOME", home, 1);
+        krtsp_tls_policy_for_url("rtsps://late.example.invalid/1", &policy);
+        CHECK(policy.mode == KRTSP_TLS_VERIFY);
+        CHECK(stat(home, &info) != 0);
+        CHECK(snprintf(directory, sizeof(directory), "%s/config", home) > 0);
+        CHECK(mkdir(home, 0700) == 0 && mkdir(directory, 0700) == 0);
+        CHECK(snprintf(path, sizeof(path), "%s/cameras.conf", directory) > 0);
+        file = fopen(path, "w");
+        CHECK(file != NULL);
+        (void)fputs("[camera \"late\"]\nmain = rtsps://late.example.invalid/1\n"
+                    "tls = insecure\n", file);
+        (void)fclose(file);
+        CHECK(chmod(path, 0600) == 0);
+        krtsp_tls_policy_for_url("rtsps://late.example.invalid/1", &policy);
+        CHECK(policy.mode == KRTSP_TLS_INSECURE);
+        (void)unlink(path);
+        (void)rmdir(directory);
+        (void)rmdir(home);
+        (void)setenv("KILIX_RTSP_HOME", scratch_dir, 1);
+    }
+    return true;
+}
+
 static bool
 test_paths(void)
 {
@@ -543,6 +688,7 @@ main(void)
         {"concurrent loads are independent",
          test_concurrent_loads_are_independent},
         {"url with equals survives", test_url_with_equals_survives},
+        {"tls settings", test_tls_settings},
         {"paths", test_paths}
     };
     size_t passed = 0u;

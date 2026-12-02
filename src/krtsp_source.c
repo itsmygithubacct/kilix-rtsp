@@ -36,6 +36,7 @@
 #include "kilix_rtsp.h"
 #include "krtsp_exec.h"
 #include "krtsp_source_internal.h"
+#include "krtsp_tls_internal.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -127,6 +128,16 @@ struct krtsp_source {
     _Atomic unsigned long long restarts;
     _Atomic unsigned long long stalls;
     _Atomic int consecutive_failures;
+
+    /* Certificate policy, copied at start; options.tls points here. */
+    krtsp_tls_policy tls;
+    /* The relay in front of the current child, for a checked rtsps://
+     * stream.  Supervisor thread only. */
+    krtsp_tls_relay *relay;
+    /* Readable once stopping, so a TLS connect in progress gives up. */
+    int cancel[2];
+    /* Newest TLS refusal; guarded by lock. */
+    char tls_error[320];
 };
 
 static long long monotonic_ms(void)
@@ -168,6 +179,7 @@ void krtsp_source_options_init(krtsp_source_options *options)
     options->segment_stall_ms = 0;
     options->timestamps = false;
     options->sequential = false;
+    options->tls = NULL;
 }
 
 const char *krtsp_status_name(krtsp_status status)
@@ -466,6 +478,54 @@ static void fill_args_request(const krtsp_source *source,
                                 : NULL;
     /* The child sees its end of the timestamp pipe as descriptor 3. */
     request->frame_timestamps = source->timestamps ? "pipe:3" : NULL;
+    request->tls = &source->tls;
+}
+
+/* Keep the newest TLS refusal for krtsp_source_tls_error(), and put it in
+ * the log beside FFmpeg's own lines.  It names host and port only. */
+static void note_tls_error(krtsp_source *source, const char *text)
+{
+    pthread_mutex_lock(&source->lock);
+    (void)snprintf(source->tls_error, sizeof(source->tls_error), "%s", text);
+    pthread_mutex_unlock(&source->lock);
+    if (text[0] != '\0' && source->options.log_path != NULL) {
+        int fd = open(source->options.log_path,
+                      O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW,
+                      0600);
+
+        if (fd >= 0) {
+            char line[400];
+            int printed = snprintf(line, sizeof(line), "kilix-rtsp: %s\n",
+                                   text);
+
+            if (printed > 0) {
+                size_t length = (size_t)printed < sizeof(line)
+                                    ? (size_t)printed : sizeof(line) - 1u;
+                ssize_t wrote;
+
+                do {
+                    wrote = write(fd, line, length);
+                } while (wrote < 0 && errno == EINTR);
+            }
+            (void)close(fd);
+        }
+    }
+}
+
+/* End the relay of a child that has been reaped, keeping its reason if a
+ * reconnection was refused. */
+static void stop_relay(krtsp_source *source)
+{
+    char error[320];
+
+    if (source->relay == NULL) {
+        return;
+    }
+    if (krtsp_tls_relay_error(source->relay, error, sizeof(error))) {
+        note_tls_error(source, error);
+    }
+    krtsp_tls_relay_stop(source->relay);
+    source->relay = NULL;
 }
 
 static bool move_above_stdio(int *fd)
@@ -757,9 +817,25 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd, int *stats_fd)
     pid_t pid;
     int rc;
 
+    char relayed[KRTSP_URL_MAX + 64];
+
     *read_fd = -1;
     *stats_fd = -1;
     fill_args_request(source, &request);
+    if (krtsp_tls_needs_relay(request.url, &source->tls)) {
+        char error[320];
+
+        /* Checked before FFmpeg exists: a refused certificate is an
+         * outage with a reason, retried with the usual backoff. */
+        if (!krtsp_tls_relay_open(&source->relay, source->url, &source->tls,
+                                  source->cancel[0], relayed,
+                                  sizeof(relayed), error, sizeof(error))) {
+            note_tls_error(source, error);
+            return -1;
+        }
+        note_tls_error(source, "");
+        request.url = relayed;
+    }
     if (krtsp_url_has_userinfo(request.url) &&
         (is_rtsp_url(request.url) || is_http_url(request.url))) {
         /* Refuse rather than fall back to argv: a camera that cannot be
@@ -767,6 +843,7 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd, int *stats_fd)
          * fallback is a password published to every local account. */
         input_fd = krtsp_open_input(&request, true);
         if (input_fd < 0) {
+            stop_relay(source);
             return -1;
         }
         request.input_file = "/dev/stdin";
@@ -893,6 +970,7 @@ actions_fail:
     (void)posix_spawnattr_destroy(&attributes);
     (void)posix_spawn_file_actions_destroy(&actions);
 fail:
+    stop_relay(source);
     if (input_fd >= 0) close(input_fd);
     if (err_fd >= 0) {
         (void)close(err_fd);
@@ -1326,6 +1404,7 @@ static void *supervisor_main(void *argument)
             if (stats_fd >= 0) {
                 (void)close(stats_fd);
             }
+            stop_relay(source);
             pthread_mutex_lock(&source->lock);
             source->child = -1;
             source->pipe_read = -1;
@@ -1491,6 +1570,7 @@ static void *supervisor_main(void *argument)
         if (stats_to_close >= 0) {
             (void)close(stats_to_close);
         }
+        stop_relay(source);
         if (is_stopping(source)) {
             break;
         }
@@ -1518,6 +1598,7 @@ static void *supervisor_main(void *argument)
         }
         backoff = next_backoff(backoff, source->options.backoff_max_ms);
     }
+    stop_relay(source);
     return NULL;
 }
 
@@ -1529,6 +1610,8 @@ static void free_source_storage(krtsp_source *source)
         return;
     }
     krtsp_frame_free(source->frame);
+    if (source->cancel[0] >= 0) (void)close(source->cancel[0]);
+    if (source->cancel[1] >= 0) (void)close(source->cancel[1]);
     free(source->owned_record_pattern);
     free(source->owned_record_dir);
     free(source->owned_log_path);
@@ -1611,6 +1694,19 @@ bool krtsp_source_start(
     source->child = -1;
     source->pipe_read = -1;
     source->stats_read = -1;
+    source->cancel[0] = source->cancel[1] = -1;
+    if (pipe2(source->cancel, O_CLOEXEC) != 0) {
+        source->cancel[0] = source->cancel[1] = -1;
+        free_source_storage(source);
+        return false;
+    }
+    /* Explicit, or whatever the configuration says for this endpoint. */
+    if (options->tls != NULL) {
+        source->tls = *options->tls;
+    } else {
+        krtsp_tls_policy_for_url(url, &source->tls);
+    }
+    source->options.tls = &source->tls;
     if (!copy_option_string(&source->owned_log_path,
                             &source->options.log_path, options->log_path) ||
         !copy_option_string(&source->owned_record_dir,
@@ -1668,7 +1764,19 @@ bool krtsp_source_start(
         char *argv[KRTSP_ARGV_MAX];
         char storage[KRTSP_ARGV_STORAGE_MAX];
 
+        char relayed[KRTSP_URL_MAX + 64];
+
         fill_args_request(source, &request);
+        /* A relayed stream is spawned with its loopback URL; check the
+         * longest one it can have. */
+        if (krtsp_tls_needs_relay(request.url, &source->tls)) {
+            if (!krtsp_tls_local_url(request.url, 65535u, relayed,
+                                     sizeof(relayed))) {
+                free_source_storage(source);
+                return false;
+            }
+            request.url = relayed;
+        }
         if (krtsp_build_argv(&request, argv, KRTSP_ARGV_MAX, storage,
                              sizeof(storage)) == 0u) {
             free_source_storage(source);
@@ -1738,6 +1846,13 @@ void krtsp_source_stop(krtsp_source *source)
     source->stopping = true;
     pthread_cond_broadcast(&source->wakeup);
     pthread_cond_broadcast(&source->consumed);
+    {
+        ssize_t wrote;
+
+        do {
+            wrote = write(source->cancel[1], "x", 1u);
+        } while (wrote < 0 && errno == EINTR);
+    }
     /* Kill the child from here too: the supervisor may be inside its
      * one-second wait, and the reader is blocked on a pipe that only the
      * child's death will close. */
@@ -1754,6 +1869,21 @@ void krtsp_source_stop(krtsp_source *source)
     (void)pthread_cond_destroy(&source->wakeup);
     (void)pthread_mutex_destroy(&source->lock);
     free_source_storage(source);
+}
+
+bool krtsp_source_tls_error(krtsp_source *source, char *out,
+                            size_t capacity)
+{
+    bool have;
+
+    if (source == NULL || out == NULL || capacity == 0u) {
+        return false;
+    }
+    pthread_mutex_lock(&source->lock);
+    have = source->tls_error[0] != '\0';
+    (void)snprintf(out, capacity, "%s", source->tls_error);
+    pthread_mutex_unlock(&source->lock);
+    return have;
 }
 
 const uint8_t *krtsp_source_borrow(krtsp_source *source, int *age_ms)

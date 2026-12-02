@@ -180,13 +180,105 @@ test_a_local_file_is_not_given_rtsp_options(void)
                              sizeof(storage));
     CHECK(!has_arg(count, "-ss"));
 
-    /* rtsps is still a camera. */
+    /* rtsps is still a camera, when its certificate is explicitly left
+     * unchecked; a checked one is given as its relay's rtsp:// URL. */
+    {
+        krtsp_tls_policy insecure;
+
+        krtsp_tls_policy_init(&insecure);
+        insecure.mode = KRTSP_TLS_INSECURE;
+        krtsp_args_request_init(&request);
+        request.url = "rtsps://camera.example/stream";
+        request.tls = &insecure;
+        count = krtsp_build_argv(&request, argv, KRTSP_ARGV_MAX, storage,
+                                 sizeof(storage));
+        CHECK(has_pair(count, "-rtsp_transport", "tcp"));
+        CHECK(!has_arg(count, "-re"));
+    }
+    return true;
+}
+
+/*
+ * FFmpeg's RTSPS ignores tls_verify, so the builder must never hand it a
+ * checked rtsps:// stream, and a plain rtsp:// input (a relay, or a camera
+ * that might redirect) must not be able to open TLS of its own.
+ */
+static bool
+test_tls_inputs_follow_the_policy(void)
+{
+    krtsp_args_request request;
+    krtsp_tls_policy policy;
+    char directory[] = "/tmp/krtsp-tls-args-XXXXXX";
+    char path[128];
+    char body[2048];
+    FILE *file;
+    size_t count;
+    size_t length;
+
+    CHECK(mkdtemp(directory) != NULL);
+    (void)snprintf(path, sizeof(path), "%s/in.ffconcat", directory);
+
+    /* rtsps:// under the default, VERIFY or PIN: refused, on argv and in a
+     * manifest alike. */
     krtsp_args_request_init(&request);
-    request.url = "rtsps://camera.example/stream";
-    count = krtsp_build_argv(&request, argv, KRTSP_ARGV_MAX, storage,
-                             sizeof(storage));
-    CHECK(has_pair(count, "-rtsp_transport", "tcp"));
-    CHECK(!has_arg(count, "-re"));
+    request.url = "rtsps://cam1:secret@example.invalid/stream";
+    CHECK(build(&request) == 0u);
+    CHECK(!krtsp_write_input_file(&request, path));
+    CHECK(access(path, F_OK) != 0);
+    krtsp_tls_policy_init(&policy);
+    request.tls = &policy;
+    CHECK(build(&request) == 0u);
+    policy.mode = KRTSP_TLS_PIN;
+    CHECK(build(&request) == 0u);
+    request.input_file = "/dev/stdin";
+    CHECK(build(&request) == 0u);
+    /* Only the explicit opt-out reaches FFmpeg, and then with TLS allowed. */
+    policy.mode = KRTSP_TLS_INSECURE;
+    count = build(&request);
+    CHECK(count > 0u);
+    CHECK(has_pair(count, "-protocol_whitelist",
+                   "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto"));
+
+    /* A relayed stream: plain RTSP to loopback, no TLS protocol at all. */
+    krtsp_tls_policy_init(&policy);
+    request.url = "rtsp://cam1:secret@127.0.0.1:40000/stream";
+    request.input_file = "/dev/stdin";
+    count = build(&request);
+    CHECK(count > 0u);
+    CHECK(has_pair(count, "-protocol_whitelist", "file,rtsp,tcp,udp,rtp"));
+    request.url = "rtsp://127.0.0.1:40000/stream";
+    request.input_file = NULL;
+    count = build(&request);
+    CHECK(count > 0u);
+    CHECK(has_pair(count, "-protocol_whitelist", "rtsp,tcp,udp,rtp"));
+    CHECK(has_pair(count, "-i", "rtsp://127.0.0.1:40000/stream"));
+
+    /* https:// is checked by FFmpeg's HTTP stack, which honours these. */
+    request.url = "https://example.invalid/live.mjpeg";
+    (void)snprintf(policy.ca_file, sizeof(policy.ca_file), "/tmp/ca.pem");
+    count = build(&request);
+    CHECK(count > 0u);
+    CHECK(has_pair(count, "-tls_verify", "1"));
+    CHECK(has_pair(count, "-ca_file", "/tmp/ca.pem"));
+    request.url = "https://cam1:secret@example.invalid/live.mjpeg";
+    CHECK(krtsp_write_input_file(&request, path));
+    file = fopen(path, "r");
+    CHECK(file != NULL);
+    length = fread(body, 1u, sizeof(body) - 1u, file);
+    (void)fclose(file);
+    body[length] = '\0';
+    (void)unlink(path);
+    CHECK(strstr(body, "option tls_verify 1\n") != NULL);
+    CHECK(strstr(body, "option ca_file /tmp/ca.pem\n") != NULL);
+    policy.mode = KRTSP_TLS_INSECURE;
+    request.url = "https://example.invalid/live.mjpeg";
+    count = build(&request);
+    CHECK(count > 0u);
+    CHECK(!has_arg(count, "-tls_verify"));
+    /* Pinning is not something FFmpeg's HTTPS can do. */
+    policy.mode = KRTSP_TLS_PIN;
+    CHECK(build(&request) == 0u);
+    (void)rmdir(directory);
     return true;
 }
 
@@ -854,7 +946,8 @@ main(void)
         {"log text is redacted", test_log_text_is_redacted},
         {"input file keeps the url off argv",
          test_input_file_keeps_the_url_off_argv},
-        {"frame timestamps are opt in", test_frame_timestamps_are_opt_in}
+        {"frame timestamps are opt in", test_frame_timestamps_are_opt_in},
+        {"tls inputs follow the policy", test_tls_inputs_follow_the_policy}
     };
     size_t passed = 0u;
 

@@ -72,6 +72,55 @@ void krtsp_args_request_init(krtsp_args_request *request)
     request->segment_list = NULL;
     request->input_file = NULL;
     request->frame_timestamps = NULL;
+    request->tls = NULL;
+}
+
+/*
+ * What FFmpeg may be given for a TLS input under this policy.
+ *
+ * An rtsps:// URL only with the explicit insecure opt-out: FFmpeg's RTSPS
+ * ignores tls_verify, so a checked stream arrives here as its relay's
+ * rtsp:// URL instead.  https:// is checked by FFmpeg's own HTTP stack,
+ * which cannot pin.
+ */
+static bool tls_input_allowed(const char *url, const krtsp_tls_policy *tls)
+{
+    krtsp_tls_mode mode = tls != NULL ? tls->mode : KRTSP_TLS_VERIFY;
+
+    if (strncasecmp(url, "rtsps://", 8) == 0) {
+        return mode == KRTSP_TLS_INSECURE;
+    }
+    if (strncasecmp(url, "https://", 8) == 0) {
+        return mode != KRTSP_TLS_PIN;
+    }
+    return true;
+}
+
+static bool https_verified(const char *url, const krtsp_tls_policy *tls)
+{
+    return strncasecmp(url, "https://", 8) == 0 &&
+           (tls == NULL || tls->mode == KRTSP_TLS_VERIFY);
+}
+
+/* Protocols an input may open.  Plain rtsp:// never negotiates TLS
+ * inside FFmpeg, so neither a relayed stream nor a redirect from a
+ * camera can reach a server nobody checked. */
+static const char *input_whitelist(const char *url, bool manifest)
+{
+    if (strncasecmp(url, "rtsps://", 8) == 0) {
+        return manifest ? "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto"
+                        : "rtsp,rtsps,tcp,udp,rtp,tls,crypto";
+    }
+    if (strncasecmp(url, "rtsp://", 7) == 0) {
+        return manifest ? "file,rtsp,tcp,udp,rtp" : "rtsp,tcp,udp,rtp";
+    }
+    return manifest ? "file,http,https,tcp,tls,crypto"
+                    : "http,https,tcp,tls,crypto";
+}
+
+const char *krtsp_input_whitelist(const char *url, bool manifest)
+{
+    return url != NULL ? input_whitelist(url, manifest) : NULL;
 }
 
 /* Append one NUL-terminated argument, pointing the next argv slot at it. */
@@ -148,6 +197,9 @@ size_t krtsp_build_argv(
     if (request->url == NULL || request->url[0] == '\0') {
         return 0u;
     }
+    if (!tls_input_allowed(request->url, request->tls)) {
+        return 0u;
+    }
     /* Either both dimensions or neither: a half-specified scale silently
      * changes aspect ratio, and the caller sizes frame buffers from these. */
     if ((request->width > 0) != (request->height > 0)) {
@@ -222,8 +274,7 @@ size_t krtsp_build_argv(
         push_arg(&writer, "-safe");
         push_arg(&writer, "0");
         push_arg(&writer, "-protocol_whitelist");
-        push_arg(&writer, network_input ? "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto"
-                                       : "file,http,https,tcp,tls,crypto");
+        push_arg(&writer, input_whitelist(request->url, true));
     } else if (network_input) {
         /*
          * RTSP options go to RTSP inputs only.
@@ -246,6 +297,8 @@ size_t krtsp_build_argv(
         push_arg(&writer,
                  request->legacy_timeout_flag ? "-stimeout" : "-timeout");
         push_arg(&writer, "10000000");
+        push_arg(&writer, "-protocol_whitelist");
+        push_arg(&writer, input_whitelist(request->url, false));
     } else if (request->seek_seconds > 0) {
         /* Before -i on purpose: after it, ffmpeg decodes and throws away
          * everything up to the offset, which for a nine-hour-old moment
@@ -264,6 +317,17 @@ size_t krtsp_build_argv(
          * at the thing that recorded it.
          */
         push_arg(&writer, "-re");
+    }
+    /* FFmpeg's HTTP stack does check certificates when asked.  A manifest
+     * carries the same options itself. */
+    if (request->input_file == NULL &&
+        https_verified(request->url, request->tls)) {
+        push_arg(&writer, "-tls_verify");
+        push_arg(&writer, "1");
+        if (request->tls != NULL && request->tls->ca_file[0] != '\0') {
+            push_arg(&writer, "-ca_file");
+            push_arg(&writer, request->tls->ca_file);
+        }
     }
     /* Keep probe packets for replay and stream copy: they may contain the
      * only keyframe in the segment. Low latency is for live views only. */
@@ -689,8 +753,12 @@ static bool format_input(const krtsp_args_request *request, bool tcp, char *body
     char escaped[KRTSP_ARGV_STORAGE_MAX];
     char quoted[KRTSP_ARGV_STORAGE_MAX * 2];
     int printed;
+    bool ca_option;
 
     if (request == NULL || request->url == NULL) return false;
+    if (!tls_input_allowed(request->url, request->tls)) return false;
+    ca_option = https_verified(request->url, request->tls) &&
+                request->tls != NULL && request->tls->ca_file[0] != '\0';
     if (!krtsp_url_escape_password(request->url, escaped, sizeof(escaped)) ||
         !quote_concat(escaped, quoted, sizeof(quoted))) {
         return false;
@@ -700,12 +768,18 @@ static bool format_input(const krtsp_args_request *request, bool tcp, char *body
                        "file %s\n"
                        "option user_agent kilix-rtsp/%d.%d.%d\n"
                        "%s"
-                       "option %s 10000000\n",
+                       "option %s 10000000\n"
+                       "%s%s%s%s",
                        quoted, KILIX_RTSP_VERSION_MAJOR,
                        KILIX_RTSP_VERSION_MINOR, KILIX_RTSP_VERSION_PATCH,
                        tcp && is_rtsp_url(request->url) ? "option rtsp_transport tcp\n" : "",
                        is_http_url(request->url) ? "rw_timeout" :
-                       request->legacy_timeout_flag ? "stimeout" : "timeout");
+                       request->legacy_timeout_flag ? "stimeout" : "timeout",
+                       https_verified(request->url, request->tls)
+                           ? "option tls_verify 1\n" : "",
+                       ca_option ? "option ca_file " : "",
+                       ca_option ? request->tls->ca_file : "",
+                       ca_option ? "\n" : "");
     return printed >= 0 && (size_t)printed < size;
 }
 

@@ -10,19 +10,57 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
                       size_t capacity, int timeout_ms)
 {
+    return krtsp_run_ffprobe_checked(url, NULL, force_tcp, output, capacity,
+                                     timeout_ms, NULL, 0u);
+}
+
+int krtsp_run_ffprobe_checked(const char *url, const krtsp_tls_policy *tls,
+                              bool force_tcp, char *output, size_t capacity,
+                              int timeout_ms, char *error,
+                              size_t error_capacity)
+{
     const char *binary = getenv("KILIX_RTSP_FFPROBE");
-    char *argv[32];
+    char *argv[40];
     size_t at = 0u;
     int input_fd = -1;
     int result;
+    krtsp_tls_policy policy;
+    krtsp_tls_relay *relay = NULL;
+    char relayed[KRTSP_URL_MAX + 64];
+    char scratch[320];
 
+    if (error == NULL || error_capacity == 0u) {
+        error = scratch;
+        error_capacity = sizeof(scratch);
+    }
+    error[0] = '\0';
     if (url == NULL || url[0] == '\0') {
         return KRTSP_EXEC_ERROR;
+    }
+    if (tls != NULL) {
+        policy = *tls;
+    } else {
+        krtsp_tls_policy_for_url(url, &policy);
+    }
+    /* The probe opens the camera the same way the stream will: a checked
+     * rtsps:// endpoint only through its relay. */
+    if (krtsp_tls_needs_relay(url, &policy)) {
+        if (!krtsp_tls_relay_start(&relay, url, &policy, relayed,
+                                   sizeof(relayed), error, error_capacity)) {
+            return KRTSP_EXEC_TLS;
+        }
+        url = relayed;
+    } else if (strncasecmp(url, "https://", 8) == 0 &&
+               policy.mode == KRTSP_TLS_PIN) {
+        (void)snprintf(error, error_capacity,
+                       "tls_pin applies to rtsps:// streams; use tls_ca");
+        return KRTSP_EXEC_TLS;
     }
     if (binary == NULL || binary[0] == '\0') {
         binary = "ffprobe";
@@ -38,15 +76,18 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
 
         krtsp_args_request_init(&request);
         request.url = url;
+        request.tls = &policy;
         input_fd = krtsp_open_input(&request, force_tcp);
-        if (input_fd < 0) return KRTSP_EXEC_ERROR;
+        if (input_fd < 0) {
+            krtsp_tls_relay_stop(relay);
+            return KRTSP_EXEC_ERROR;
+        }
         argv[at++] = (char *)"-f";
         argv[at++] = (char *)"concat";
         argv[at++] = (char *)"-safe";
         argv[at++] = (char *)"0";
         argv[at++] = (char *)"-protocol_whitelist";
-        argv[at++] = is_rtsp_url(url) ? (char *)"file,rtsp,rtsps,tcp,udp,rtp,tls,crypto"
-                                       : (char *)"file,http,https,tcp,tls,crypto";
+        argv[at++] = (char *)krtsp_input_whitelist(url, true);
         force_tcp = false;
         url = "/dev/stdin";
     }
@@ -62,6 +103,17 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
         strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0)) {
         argv[at++] = (char *)"-timeout";
         argv[at++] = (char *)"5000000";
+        argv[at++] = (char *)"-protocol_whitelist";
+        argv[at++] = (char *)krtsp_input_whitelist(url, false);
+        if (strncmp(url, "https://", 8) == 0 &&
+            policy.mode == KRTSP_TLS_VERIFY) {
+            argv[at++] = (char *)"-tls_verify";
+            argv[at++] = (char *)"1";
+            if (policy.ca_file[0] != '\0') {
+                argv[at++] = (char *)"-ca_file";
+                argv[at++] = policy.ca_file;
+            }
+        }
     }
     /* Low-bitrate substreams need enough input to determine geometry. */
     argv[at++] = (char *)"-analyzeduration";
@@ -80,5 +132,13 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
 
     result = krtsp_exec_capture(binary, argv, output, capacity, timeout_ms, input_fd);
     if (input_fd >= 0) close(input_fd);
+    if (relay != NULL) {
+        /* A reconnection the relay refused explains a failed probe. */
+        if (krtsp_tls_relay_error(relay, error, error_capacity) &&
+            result == 0) {
+            error[0] = '\0';
+        }
+        krtsp_tls_relay_stop(relay);
+    }
     return result;
 }

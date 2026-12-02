@@ -23,6 +23,7 @@
  */
 
 #include "kilix_rtsp.h"
+#include "krtsp_tls_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -30,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -215,6 +217,116 @@ static bool parse_pair(char *line, char **key, char **value)
     return (*key)[0] != '\0';
 }
 
+/* Which TLS keys a camera section gave, for the checks that need all of
+ * them at once. */
+enum {
+    TLS_NAMED = 1u,
+    TLS_CA = 2u,
+    TLS_PIN = 4u
+};
+
+/* tls_ca goes into an FFmpeg option for https inputs, so keep it a plain
+ * absolute path that needs no quoting. */
+static bool safe_ca_path(const char *value)
+{
+    if (value[0] != '/') {
+        return false;
+    }
+    for (const unsigned char *scan = (const unsigned char *)value;
+         *scan != '\0'; ++scan) {
+        if (*scan <= 0x20u || *scan == 0x7fu || *scan == '\'' ||
+            *scan == '"' || *scan == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool uses_scheme(const krtsp_camera *camera, const char *scheme)
+{
+    size_t length = strlen(scheme);
+
+    return strncasecmp(camera->url_main, scheme, length) == 0 ||
+           strncasecmp(camera->url_sub, scheme, length) == 0;
+}
+
+/* Resolve the TLS keys a camera gave and check them against each other
+ * and against every other camera on the same endpoint. */
+static bool settle_tls(krtsp_config *config, const unsigned char *given,
+                       const krtsp_tls_mode *named, char *error,
+                       size_t error_capacity)
+{
+    for (size_t index = 0u; index < config->camera_count; ++index) {
+        krtsp_camera *camera = &config->cameras[index];
+
+        if ((given[index] & TLS_PIN) != 0u) {
+            if ((given[index] & TLS_NAMED) != 0u &&
+                named[index] != KRTSP_TLS_PIN) {
+                set_error(error, error_capacity,
+                          "camera '%s': tls_pin needs tls = pin",
+                          camera->name);
+                return false;
+            }
+            if (uses_scheme(camera, "https://")) {
+                set_error(error, error_capacity,
+                          "camera '%s': tls_pin applies to rtsps:// streams; "
+                          "use tls_ca for https://", camera->name);
+                return false;
+            }
+            camera->tls.mode = KRTSP_TLS_PIN;
+        } else if ((given[index] & TLS_NAMED) != 0u) {
+            if (named[index] == KRTSP_TLS_PIN) {
+                set_error(error, error_capacity,
+                          "camera '%s': tls = pin needs tls_pin",
+                          camera->name);
+                return false;
+            }
+            camera->tls.mode = named[index];
+        }
+        if ((given[index] & TLS_CA) != 0u &&
+            camera->tls.mode != KRTSP_TLS_VERIFY) {
+            set_error(error, error_capacity,
+                      "camera '%s': tls_ca applies only to tls = verify",
+                      camera->name);
+            return false;
+        }
+    }
+    /* A certificate belongs to an endpoint, so two cameras on one endpoint
+     * (two channels of one recorder) must agree on how to check it. */
+    for (size_t a = 0u; a < config->camera_count; ++a) {
+        const krtsp_camera *first = &config->cameras[a];
+        const char *first_urls[2] = {first->url_main, first->url_sub};
+
+        for (size_t b = a; b < config->camera_count; ++b) {
+            const krtsp_camera *second = &config->cameras[b];
+            const char *second_urls[2] = {second->url_main, second->url_sub};
+
+            if (memcmp(&first->tls, &second->tls, sizeof(first->tls)) == 0) {
+                continue;
+            }
+            for (size_t i = 0u; i < 2u; ++i) {
+                for (size_t j = 0u; j < 2u; ++j) {
+                    char left[320];
+                    char right[320];
+
+                    if (krtsp_tls_endpoint_key(first_urls[i], left,
+                                               sizeof(left)) &&
+                        krtsp_tls_endpoint_key(second_urls[j], right,
+                                               sizeof(right)) &&
+                        strcmp(left, right) == 0) {
+                        set_error(error, error_capacity,
+                                  "cameras '%s' and '%s' share a TLS "
+                                  "endpoint but not its tls settings",
+                                  first->name, second->name);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 static bool copy_field(char *destination, size_t capacity, const char *source)
 {
     size_t length = strlen(source);
@@ -393,6 +505,8 @@ bool krtsp_config_load(
     krtsp_group *group = NULL;
     int line_number = 0;
     bool ok = true;
+    unsigned char tls_given[KRTSP_CAMERAS_MAX] = {0};
+    krtsp_tls_mode tls_named[KRTSP_CAMERAS_MAX] = {KRTSP_TLS_VERIFY};
 
     if (error != NULL && error_capacity > 0u) {
         error[0] = '\0';
@@ -591,6 +705,56 @@ bool krtsp_config_load(
                     ok = false;
                     break;
                 }
+            } else if (strcmp(key, "tls") == 0 ||
+                       strcmp(key, "tls_ca") == 0 ||
+                       strcmp(key, "tls_pin") == 0) {
+                const size_t index = (size_t)(camera - config->cameras);
+                const unsigned flag = strcmp(key, "tls") == 0 ? TLS_NAMED
+                                      : strcmp(key, "tls_ca") == 0 ? TLS_CA
+                                                                   : TLS_PIN;
+
+                if ((tls_given[index] & flag) != 0u) {
+                    set_error(error, error_capacity,
+                              "line %d: duplicate %s", line_number, key);
+                    ok = false;
+                    break;
+                }
+                tls_given[index] = (unsigned char)(tls_given[index] | flag);
+                if (flag == TLS_NAMED) {
+                    if (strcmp(value, "verify") == 0) {
+                        tls_named[index] = KRTSP_TLS_VERIFY;
+                    } else if (strcmp(value, "pin") == 0) {
+                        tls_named[index] = KRTSP_TLS_PIN;
+                    } else if (strcmp(value, "insecure") == 0) {
+                        tls_named[index] = KRTSP_TLS_INSECURE;
+                    } else {
+                        set_error(error, error_capacity,
+                                  "line %d: tls must be verify, pin or "
+                                  "insecure", line_number);
+                        ok = false;
+                        break;
+                    }
+                } else if (flag == TLS_CA) {
+                    if (!safe_ca_path(value) ||
+                        !copy_field(camera->tls.ca_file,
+                                    sizeof(camera->tls.ca_file), value)) {
+                        set_error(error, error_capacity,
+                                  "line %d: tls_ca must be an absolute path "
+                                  "without spaces or quotes, shorter than "
+                                  "%d bytes", line_number,
+                                  KRTSP_TLS_PATH_MAX);
+                        ok = false;
+                        break;
+                    }
+                } else if (!krtsp_tls_parse_pin(value,
+                                                camera->tls.pin_sha256)) {
+                    set_error(error, error_capacity,
+                              "line %d: tls_pin must be a SHA-256 "
+                              "fingerprint such as sha256:AB:CD:...",
+                              line_number);
+                    ok = false;
+                    break;
+                }
             } else {
                 set_error(error, error_capacity,
                           "line %d: unknown camera key '%s'", line_number,
@@ -665,10 +829,15 @@ bool krtsp_config_load(
         }
     }
 
+    if (ok) {
+        ok = settle_tls(config, tls_given, tls_named, error, error_capacity);
+    }
+
     if (!ok) {
         free(config);
         return false;
     }
+    krtsp_tls_remember_config(config);
     *out = config;
     return true;
 }

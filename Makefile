@@ -14,7 +14,7 @@ WARNINGS := \
 CFLAGS ?= -O2 -g
 override CFLAGS += -std=c11 -fPIC $(WARNINGS) $(EXTRA_CFLAGS)
 override LDFLAGS += $(EXTRA_LDFLAGS)
-LDLIBS += -lpthread -lm
+LDLIBS += -lssl -lcrypto -lpthread -lm
 DEPFLAGS := -MMD -MP
 
 # Vendored, pinned dependencies for the terminal-facing commands.  The
@@ -71,7 +71,8 @@ OBJECTS := \
 	$(BUILD_DIR)/krtsp_mosaic.o \
 	$(BUILD_DIR)/krtsp_buffer.o \
 	$(BUILD_DIR)/krtsp_history.o \
-	$(BUILD_DIR)/krtsp_detect.o
+	$(BUILD_DIR)/krtsp_detect.o \
+	$(BUILD_DIR)/krtsp_tls.o
 
 STATIC_LIB := $(BUILD_DIR)/lib$(PROJECT).a
 SHARED_LIB := $(BUILD_DIR)/lib$(PROJECT).so
@@ -87,7 +88,8 @@ TESTS := \
 	$(BUILD_DIR)/test-buffer \
 	$(BUILD_DIR)/test-history \
 	$(BUILD_DIR)/test-detect \
-	$(BUILD_DIR)/test-attach
+	$(BUILD_DIR)/test-attach \
+	$(BUILD_DIR)/test-tls
 
 FAKE_FFMPEG := $(BUILD_DIR)/fake-ffmpeg
 FAKE_DETECTOR := $(BUILD_DIR)/fake-detector
@@ -166,6 +168,12 @@ $(BUILD_DIR)/test-probe: tests/test_probe.c $(BUILD_DIR)/krtsp_probe.o \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -Isrc $< \
 		$(BUILD_DIR)/krtsp_probe.o $(STATIC_LIB) $(LDLIBS) -o $@
 
+# The TLS tests drive the probe front end and serve their own TLS.
+$(BUILD_DIR)/test-tls: tests/test_tls.c $(BUILD_DIR)/krtsp_probe.o \
+		$(STATIC_LIB) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -Isrc $< \
+		$(BUILD_DIR)/krtsp_probe.o $(STATIC_LIB) $(LDLIBS) -o $@
+
 # The composite is exercised against a reference implementation, so it
 # needs the compose object and the raster it draws with.
 $(BUILD_DIR)/test-compose: tests/test_compose.c $(BUILD_DIR)/krtsp_compose.o \
@@ -195,10 +203,14 @@ $(BUILD_DIR)/media-fixture: tests/media_fixture.c $(STATIC_LIB) | $(BUILD_DIR)
 $(BUILD_DIR)/test-reservation: tests/test_reservation.c $(STATIC_LIB) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< $(STATIC_LIB) $(LDLIBS) -o $@
 
-test: $(BUILD_DIR)/test-reservation $(BUILD_DIR)/media-fixture $(TESTS) $(FAKE_FFMPEG) $(FAKE_DETECTOR) $(BUILD_DIR)/kilix-rtsp
+TLS_FIXTURES := $(BUILD_DIR)/tls
+$(TLS_FIXTURES)/ca.pem: tests/tls/make-fixtures.sh
+	@sh tests/tls/make-fixtures.sh "$(TLS_FIXTURES)"
+
+test: $(TLS_FIXTURES)/ca.pem $(BUILD_DIR)/test-reservation $(BUILD_DIR)/media-fixture $(TESTS) $(FAKE_FFMPEG) $(FAKE_DETECTOR) $(BUILD_DIR)/kilix-rtsp
 	@set -e; for t in $(TESTS); do \
 		printf '\n== %s ==\n' "$$t"; \
-		KRTSP_FAKE_FFMPEG="$(abspath $(FAKE_FFMPEG))" KRTSP_FAKE_DETECTOR="$(abspath $(FAKE_DETECTOR))" "$$t"; \
+		KRTSP_TLS_FIXTURES="$(abspath $(TLS_FIXTURES))" KRTSP_FAKE_FFMPEG="$(abspath $(FAKE_FFMPEG))" KRTSP_FAKE_DETECTOR="$(abspath $(FAKE_DETECTOR))" "$$t"; \
 	done
 	@KRTSP_FAKE_FFMPEG="$(abspath $(FAKE_FFMPEG))" \
 		sh tests/test_cli.sh "$(abspath $(BUILD_DIR)/kilix-rtsp)" \

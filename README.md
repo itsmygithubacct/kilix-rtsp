@@ -30,7 +30,8 @@ The submodules are required: the terminal-facing commands build against
 `kitty-terminal-session`, `soft-raster` and `kitty-pty-broker`. The library
 itself — acquisition and recording — depends on none of them.
 
-Dependencies are a C11 compiler, POSIX, pthreads, and the **`ffmpeg` binary at
+Dependencies are a C11 compiler, POSIX, pthreads, OpenSSL's `libssl` (Debian
+`libssl-dev`, for checking secure camera certificates), and the **`ffmpeg` binary at
 runtime** — not the FFmpeg libraries at link time. `kilix-rtsp` never links
 `libavcodec`; it spawns `ffmpeg` and reads raw frames from its stdout. That
 keeps codec failures in a separate, restartable process, makes the pipe
@@ -292,6 +293,50 @@ the URL's authority, so `rtsp://u:a/b@host/1` genuinely parses as host `u` with
 path `/b@host/1` under any conforming parser, and nothing downstream can recover
 what was meant. Existing valid percent triplets are preserved rather than
 encoded a second time; malformed percent sequences are encoded literally.
+
+### Secure streams (`rtsps://`)
+
+FFmpeg does not check RTSPS certificates. Its RTSPS demuxer ignores
+`tls_verify` and `ca_file`, so FFmpeg 7.1.5 sends requests and credentials to
+a server with an untrusted or wrong-host certificate. kilix-rtsp therefore
+never hands FFmpeg an `rtsps://` URL to check. It opens the TLS connection
+itself and checks the certificate. FFmpeg then gets plain RTSP over a loopback
+relay to that verified connection, with TLS left out of its protocol
+whitelist, so a redirect can't reach an unchecked server. Every reconnection
+is checked again. A failed check refuses the stream before any request is
+sent. The reason, such as `TLS to cam1.example.invalid:322 refused:
+certificate rejected: self-signed certificate`, goes to the source's log,
+`krtsp_source_tls_error()`, and `kilix-rtsp probe`.
+
+Each camera sets how its certificate is checked:
+
+```ini
+[camera "cam1"]
+main = rtsps://USER:PASSWORD@cam1.example.invalid/stream1
+# Default: the chain must reach a trusted CA and the certificate must name
+# the host. tls_ca replaces the system store with a private CA bundle.
+tls = verify
+tls_ca = /etc/kilix/camera-ca.pem
+
+[camera "cam2"]
+main = rtsps://USER:PASSWORD@cam2.example.invalid/stream1
+# A self-signed camera certificate, accepted by its SHA-256 fingerprint
+# alone (implies tls = pin). The chain, name and dates aren't checked.
+tls_pin = sha256:AB:CD:...:EF
+
+[camera "cam3"]
+main = rtsps://USER:PASSWORD@cam3.example.invalid/stream1
+# Explicit opt-out: FFmpeg's own TLS, which checks nothing.
+tls = insecure
+```
+
+Read the fingerprint from the camera itself, or from a trusted network path,
+with `openssl x509 -noout -fingerprint -sha256 -in cert.pem`. A refused pin
+reports the fingerprint that was presented, so you can compare the two. The
+settings belong to the endpoint (host and port), so cameras sharing one, such
+as the channels of a recorder, must agree. `https://` inputs use FFmpeg's
+HTTP stack, which does check certificates, so `-tls_verify 1` and `tls_ca` are
+passed to it. Pinning is for `rtsps://` only.
 
 ## Detached views
 

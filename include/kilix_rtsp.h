@@ -31,6 +31,92 @@ extern "C" {
 #define KILIX_RTSP_VERSION_MINOR 1
 #define KILIX_RTSP_VERSION_PATCH 0
 
+/* ------------------------------ camera TLS ------------------------------ */
+
+/*
+ * How the certificate of a secure camera stream is checked.
+ *
+ * FFmpeg cannot be trusted with this.  Its RTSPS demuxer does not hand
+ * tls_verify or ca_file to the TLS layer it opens (measured on FFmpeg
+ * 7.1.5): with both set it still sends RTSP requests, credentials
+ * included, to a server presenting an untrusted or wrong-host
+ * certificate.  So an rtsps:// stream is never given to FFmpeg as such.
+ * The library opens the TLS connection itself, checks it as the policy
+ * says, and gives FFmpeg plain RTSP over a loopback relay to that one
+ * verified connection.  A failed check refuses the stream and says why.
+ *
+ * https:// inputs go through FFmpeg's HTTP stack, which does honour
+ * tls_verify and ca_file; those flags are passed for VERIFY.  Pinning
+ * applies to rtsps:// only.
+ *
+ * Policies are per endpoint (scheme, host and port), because that is what
+ * a certificate identifies.  In cameras.conf:
+ *
+ *   tls = verify     default: chain to a trusted CA and match the host
+ *   tls_ca = /path   with verify: trust only this PEM bundle
+ *   tls_pin = sha256:AB:CD:...   the certificate's SHA-256 fingerprint,
+ *                    as `openssl x509 -noout -fingerprint -sha256` prints
+ *                    it; implies tls = pin.  Chain, name and dates are
+ *                    not checked: the fingerprint is the identity.
+ *   tls = insecure   explicit opt-out: FFmpeg's unchecked TLS, as before
+ */
+typedef enum krtsp_tls_mode {
+    KRTSP_TLS_VERIFY = 0,
+    KRTSP_TLS_PIN,
+    KRTSP_TLS_INSECURE
+} krtsp_tls_mode;
+
+#define KRTSP_TLS_PATH_MAX 512
+
+typedef struct krtsp_tls_policy {
+    krtsp_tls_mode mode;
+    char ca_file[KRTSP_TLS_PATH_MAX];   /* VERIFY; empty = system store */
+    unsigned char pin_sha256[32];       /* PIN */
+} krtsp_tls_policy;
+
+/* VERIFY against the system store: what a stream gets when nothing says
+ * otherwise. */
+void krtsp_tls_policy_init(krtsp_tls_policy *policy);
+
+/* Parse "sha256:AB:CD:..." (prefix and colons optional, 64 hex digits). */
+bool krtsp_tls_parse_pin(const char *text, unsigned char out[32]);
+
+/*
+ * The policy for a stream URL: the one configured for its endpoint by the
+ * most recent krtsp_config_load() in this process, else by the default
+ * cameras.conf, else VERIFY against the system store.  A URL without TLS
+ * gets the default, which nothing then consults.
+ */
+void krtsp_tls_policy_for_url(const char *url, krtsp_tls_policy *out);
+
+/* True when this URL must reach FFmpeg through a verified relay. */
+bool krtsp_tls_needs_relay(const char *url, const krtsp_tls_policy *policy);
+
+/*
+ * A loopback relay to one rtsps:// endpoint.
+ *
+ * Start connects and checks the certificate before returning, so a
+ * refusal is reported here, with its reason in `error` (host and port,
+ * never credentials).  On success `local_url` receives the same URL as
+ * rtsp://[userinfo@]127.0.0.1:PORT/path for FFmpeg.  Every connection
+ * made to that port is relayed over its own verified TLS connection; one
+ * that fails the check is closed before any byte reaches the camera, and
+ * krtsp_tls_relay_error() reports why.
+ *
+ * The listener accepts only loopback peers and offers nothing a local
+ * account could not get by connecting to the camera itself.
+ */
+typedef struct krtsp_tls_relay krtsp_tls_relay;
+
+bool krtsp_tls_relay_start(krtsp_tls_relay **relay, const char *url,
+                           const krtsp_tls_policy *policy,
+                           char *local_url, size_t local_capacity,
+                           char *error, size_t error_capacity);
+/* The newest refusal after start, if any. */
+bool krtsp_tls_relay_error(krtsp_tls_relay *relay, char *out,
+                           size_t capacity);
+void krtsp_tls_relay_stop(krtsp_tls_relay *relay);
+
 /* -------------------------- argument building --------------------------- */
 
 /*
@@ -218,6 +304,16 @@ typedef struct krtsp_args_request {
      * krtsp_ffmpeg_supports_frame_timestamps() first.
      */
     const char *frame_timestamps;
+
+    /*
+     * Certificate policy for a TLS input; NULL means VERIFY against the
+     * system store.  An rtsps:// URL is refused (0 arguments) unless the
+     * policy is KRTSP_TLS_INSECURE: a checked stream must be given as the
+     * rtsp:// URL of its relay.  A plain rtsp:// input may not negotiate
+     * TLS inside FFmpeg at all, so a redirect cannot reach an unchecked
+     * server.
+     */
+    const krtsp_tls_policy *tls;
 } krtsp_args_request;
 
 /* Bounds for krtsp_build_argv() callers sizing their own storage.
@@ -575,6 +671,15 @@ typedef struct krtsp_source_options {
      * while the source is waiting for the consumer.
      */
     bool sequential;
+
+    /*
+     * Certificate policy for an rtsps:// or https:// URL, copied at
+     * start.  NULL takes the policy configured for the URL's endpoint
+     * (krtsp_tls_policy_for_url()).  A checked rtsps:// stream runs
+     * through a relay restarted with each FFmpeg process, so every
+     * reconnection is checked again.
+     */
+    const krtsp_tls_policy *tls;
 } krtsp_source_options;
 
 void krtsp_source_options_init(krtsp_source_options *options);
@@ -649,6 +754,14 @@ void krtsp_source_get_stats(
     const krtsp_source *source, krtsp_source_stats *out);
 
 /*
+ * Why the newest attempt to open a TLS stream was refused - certificate
+ * rejected, wrong fingerprint, unreachable - or false when none was.
+ * The same line goes to the source's log.
+ */
+bool krtsp_source_tls_error(krtsp_source *source, char *out,
+                            size_t capacity);
+
+/*
  * True when this build of ffmpeg wants the pre-libavformat-59 spelling of
  * the RTSP socket timeout.  Probed once per process by running the binary;
  * krtsp_source_start() applies it automatically.
@@ -700,6 +813,9 @@ typedef struct krtsp_camera {
     char name[KRTSP_NAME_MAX];
     char url_main[KRTSP_URL_MAX];
     char url_sub[KRTSP_URL_MAX];
+    /* From tls, tls_ca and tls_pin; VERIFY against the system store when
+     * none is given.  Applies to whichever URLs use TLS. */
+    krtsp_tls_policy tls;
 } krtsp_camera;
 
 typedef struct krtsp_group {

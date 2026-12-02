@@ -40,6 +40,15 @@ sub  = rtsp://USER:PASSWORD@192.0.2.11:554/live/ch1
 main = rtsp://USER:PASSWORD@192.0.2.12:10554/tcp/av0_0
 sub  = rtsp://USER:PASSWORD@192.0.2.12:10554/tcp/av0_1
 
+# A secure stream.  The certificate is checked by kilix-rtsp, not FFmpeg:
+# by default against the system CAs and the host name.  For a camera's own
+# self-signed certificate, pin its SHA-256 fingerprint instead
+# (openssl x509 -noout -fingerprint -sha256 -in cert.pem), or name a private
+# CA with tls_ca = /path/to/ca.pem.  "tls = insecure" opts out explicitly.
+[camera "secure"]
+main = rtsps://USER:PASSWORD@192.0.2.13:322/stream1
+tls_pin = sha256:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00
+
 # Named groups for `kilix-rtsp mosaic <group>`.
 [group "all"]
 cameras = front, side, sample-camera

@@ -504,6 +504,7 @@ static int command_probe(const char *target, krtsp_tier tier,
     char safe[KRTSP_URL_MAX];
     char escaped[KRTSP_ARGV_STORAGE_MAX];
     static char output[16384];
+    char tls_error[320];
     int result;
 
     if (!resolve_target(target, tier, config_path, &config, &url, &label)) {
@@ -530,7 +531,16 @@ static int command_probe(const char *target, krtsp_tier tier,
      * is also what the streaming path uses, so probing over it describes
      * the transport that will actually be used.
      */
-    result = krtsp_run_ffprobe(escaped, true, output, sizeof(output), 20000);
+    result = krtsp_run_ffprobe_checked(escaped, NULL, true, output,
+                                       sizeof(output), 20000, tls_error,
+                                       sizeof(tls_error));
+    /* A refused certificate is the answer; another transport cannot
+     * change it. */
+    if (result == KRTSP_EXEC_TLS || (result != 0 && tls_error[0] != '\0')) {
+        (void)fprintf(stderr, "kilix-rtsp: %s\n", tls_error);
+        krtsp_config_free(config);
+        return 1;
+    }
     if (result != 0 || !probe_output_is_useful(output)) {
         (void)fprintf(stderr,
                       "  (retrying with the default transport)\n");
