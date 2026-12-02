@@ -190,7 +190,10 @@ bench: $(BENCHES)
 $(BUILD_DIR)/media-fixture: tests/media_fixture.c $(STATIC_LIB) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< $(STATIC_LIB) $(LDLIBS) -o $@
 
-test: $(BUILD_DIR)/media-fixture $(TESTS) $(FAKE_FFMPEG) $(FAKE_DETECTOR) $(BUILD_DIR)/kilix-rtsp
+$(BUILD_DIR)/test-reservation: tests/test_reservation.c $(STATIC_LIB) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< $(STATIC_LIB) $(LDLIBS) -o $@
+
+test: $(BUILD_DIR)/test-reservation $(BUILD_DIR)/media-fixture $(TESTS) $(FAKE_FFMPEG) $(FAKE_DETECTOR) $(BUILD_DIR)/kilix-rtsp
 	@set -e; for t in $(TESTS); do \
 		printf '\n== %s ==\n' "$$t"; \
 		KRTSP_FAKE_FFMPEG="$(abspath $(FAKE_FFMPEG))" KRTSP_FAKE_DETECTOR="$(abspath $(FAKE_DETECTOR))" "$$t"; \
@@ -198,6 +201,10 @@ test: $(BUILD_DIR)/media-fixture $(TESTS) $(FAKE_FFMPEG) $(FAKE_DETECTOR) $(BUIL
 	@KRTSP_FAKE_FFMPEG="$(abspath $(FAKE_FFMPEG))" \
 		sh tests/test_cli.sh "$(abspath $(BUILD_DIR)/kilix-rtsp)" \
 		"$(abspath $(FAKE_FFMPEG))"
+	@$(BUILD_DIR)/test-reservation
+	@if command -v unshare >/dev/null && unshare -Urnm sh -c 'mount --make-rprivate / && mount -t tmpfs -o size=1M tmpfs /dev/shm' >/dev/null 2>&1; then \
+		unshare -Urnm sh -ec 'mount --make-rprivate /; mount -t tmpfs -o size=1M tmpfs /dev/shm; exec "$$1" constrained' sh "$(abspath $(BUILD_DIR)/test-reservation)"; \
+	fi
 	@sh tests/test_media.sh "$(abspath $(BUILD_DIR)/media-fixture)"
 	@printf '\nall test suites passed\n'
 
