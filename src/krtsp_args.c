@@ -35,6 +35,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "krtsp_input.h"
 #include "kilix_rtsp.h"
 #include "krtsp_exec.h"
 #include <stdlib.h>
@@ -191,8 +192,7 @@ size_t krtsp_build_argv(
     {
         const char *url = request->url != NULL ? request->url : "";
 
-        network_input = strncmp(url, "rtsp://", 7) == 0 ||
-                        strncmp(url, "rtsps://", 8) == 0;
+        network_input = is_rtsp_url(url);
     }
     push_arg(&writer, "ffmpeg");
 
@@ -206,7 +206,7 @@ size_t krtsp_build_argv(
     push_arg(&writer, "-nostdin");
 
     /* Input. */
-    if (network_input && request->input_file != NULL) {
+    if ((network_input || is_http_url(request->url)) && request->input_file != NULL) {
         /* The URL and its RTSP options are in the private manifest; the
          * only input argument anyone can see is its path. */
         push_arg(&writer, "-f");
@@ -214,7 +214,8 @@ size_t krtsp_build_argv(
         push_arg(&writer, "-safe");
         push_arg(&writer, "0");
         push_arg(&writer, "-protocol_whitelist");
-        push_arg(&writer, "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto");
+        push_arg(&writer, network_input ? "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto"
+                                       : "file,http,https,tcp,tls,crypto");
     } else if (network_input) {
         /*
          * RTSP options go to RTSP inputs only.
@@ -270,7 +271,7 @@ size_t krtsp_build_argv(
         push_arg(&writer, "low_delay");
     }
     push_arg(&writer, "-i");
-    if (network_input && request->input_file != NULL) {
+    if ((network_input || is_http_url(request->url)) && request->input_file != NULL) {
         push_arg(&writer, request->input_file);
     } else {
         /* Escape the password rather than trusting the caller to have
@@ -658,10 +659,12 @@ static bool format_input(const krtsp_args_request *request, char *body, size_t s
                        "ffconcat version 1.0\n"
                        "file %s\n"
                        "option user_agent kilix-rtsp/%d.%d.%d\n"
-                       "option rtsp_transport tcp\n"
+                       "%s"
                        "option %s 10000000\n",
                        quoted, KILIX_RTSP_VERSION_MAJOR,
                        KILIX_RTSP_VERSION_MINOR, KILIX_RTSP_VERSION_PATCH,
+                       is_rtsp_url(request->url) ? "option rtsp_transport tcp\n" : "",
+                       is_http_url(request->url) ? "rw_timeout" :
                        request->legacy_timeout_flag ? "stimeout" : "timeout");
     return printed >= 0 && (size_t)printed < size;
 }
