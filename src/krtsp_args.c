@@ -260,12 +260,10 @@ size_t krtsp_build_argv(
     push_arg(&writer, "make_zero");
     push_arg(&writer, "-fflags");
     push_arg(&writer, "+genpts+discardcorrupt");
-    /* Low-latency input flags trade buffering for promptness, which is
-     * right for a view and wrong for an archive: a record-only process
-     * has no latency to save and integrity to lose.  Honour the request
-     * only when something is actually being displayed. */
-    if (request->low_latency &&
-        (roles & (unsigned)KRTSP_ROLE_DECODE) != 0u) {
+    /* Keep probe packets for replay and stream copy: they may contain the
+     * only keyframe in the segment. Low latency is for live views only. */
+    if (request->low_latency && network_input &&
+        roles == (unsigned)KRTSP_ROLE_DECODE) {
         push_arg(&writer, "-fflags");
         push_arg(&writer, "nobuffer");
         push_arg(&writer, "-flags");
