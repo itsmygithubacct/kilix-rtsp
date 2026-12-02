@@ -185,7 +185,10 @@ bench: $(BENCHES)
 		printf '\n== %s ==\n' "$$b"; "$$b"; \
 	done
 
-test: $(TESTS) $(FAKE_FFMPEG) $(FAKE_DETECTOR) $(BUILD_DIR)/kilix-rtsp
+$(BUILD_DIR)/media-fixture: tests/media_fixture.c $(STATIC_LIB) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< $(STATIC_LIB) $(LDLIBS) -o $@
+
+test: $(BUILD_DIR)/media-fixture $(TESTS) $(FAKE_FFMPEG) $(FAKE_DETECTOR) $(BUILD_DIR)/kilix-rtsp
 	@set -e; for t in $(TESTS); do \
 		printf '\n== %s ==\n' "$$t"; \
 		KRTSP_FAKE_FFMPEG="$(abspath $(FAKE_FFMPEG))" KRTSP_FAKE_DETECTOR="$(abspath $(FAKE_DETECTOR))" "$$t"; \
@@ -193,6 +196,7 @@ test: $(TESTS) $(FAKE_FFMPEG) $(FAKE_DETECTOR) $(BUILD_DIR)/kilix-rtsp
 	@KRTSP_FAKE_FFMPEG="$(abspath $(FAKE_FFMPEG))" \
 		sh tests/test_cli.sh "$(abspath $(BUILD_DIR)/kilix-rtsp)" \
 		"$(abspath $(FAKE_FFMPEG))"
+	@sh tests/test_media.sh "$(abspath $(BUILD_DIR)/media-fixture)"
 	@printf '\nall test suites passed\n'
 
 SANITIZE_BUILD_DIR ?= $(BUILD_DIR)/sanitize
