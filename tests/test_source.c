@@ -8,6 +8,8 @@
 #include "kilix_rtsp.h"
 
 #include <dirent.h>
+#include <pthread.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -757,6 +759,46 @@ static bool test_default_local_source_does_not_seek(void)
     return true;
 }
 
+/* Fail only creation of the detached diagnostic relay. */
+static bool refuse_relay;
+int __real_pthread_create(pthread_t *, const pthread_attr_t *,
+                          void *(*)(void *), void *);
+int __wrap_pthread_create(pthread_t *, const pthread_attr_t *,
+                          void *(*)(void *), void *);
+
+int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *attr,
+                          void *(*fn)(void *), void *arg)
+{
+    int state;
+    if (refuse_relay && attr && pthread_attr_getdetachstate(attr, &state) == 0 &&
+        state == PTHREAD_CREATE_DETACHED) return EAGAIN;
+    return __real_pthread_create(t, attr, fn, arg);
+}
+
+static bool test_private_diagnostics(void)
+{
+    char dir[256], log[512];
+    krtsp_source_options opt;
+    CHECK(make_record_dir(dir, sizeof(dir), "diagnostic"));
+    base_options(&opt);
+    opt.log_path = log;
+    opt.max_consecutive_failures = 1;
+    for (int fail = 0; fail <= 1; fail++) {
+        krtsp_source *source = NULL;
+        snprintf(log, sizeof(log), "%s/log%d", dir, fail);
+        refuse_relay = fail != 0;
+        configure_fake("diagnostic", 0, 0);
+        CHECK(krtsp_source_start(&source, "fixture", &opt));
+        CHECK(wait_for_status(source, KRTSP_FAILED, 3000));
+        krtsp_source_stop(source);
+        CHECK(!file_contains(log, "fixture-private"));
+        if (!fail) CHECK(file_contains(log, "public diagnostic"));
+    }
+    refuse_relay = false;
+    remove_tree(dir);
+    return true;
+}
+
 typedef bool (*test_function)(void);
 
 typedef struct test_case {
@@ -768,6 +810,7 @@ int
 main(void)
 {
     static const test_case tests[] = {
+        {"private diagnostics", test_private_diagnostics},
         {"default local source does not seek", test_default_local_source_does_not_seek},
         {"frames arrive", test_frames_arrive},
         {"child exit restarts", test_child_exit_restarts},

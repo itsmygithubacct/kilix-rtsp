@@ -145,6 +145,8 @@ $(FAKE_FFMPEG): tests/fake_ffmpeg.c | $(BUILD_DIR)
 $(FAKE_DETECTOR): tests/fake_detector.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) $< -lm -o $@
 
+$(BUILD_DIR)/test-source: override LDLIBS += -Wl,--wrap=pthread_create
+
 $(BUILD_DIR)/test-%: tests/test_%.c $(STATIC_LIB) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -Isrc $< $(STATIC_LIB) \
 		$(LDLIBS) -o $@
