@@ -71,7 +71,7 @@ static bool move_above_stdio(int *fd)
 }
 
 static bool spawn_capture(const char *path, char *const argv[], int fds[2],
-                          pid_t *pid)
+                          pid_t *pid, int input_fd)
 {
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attributes;
@@ -103,8 +103,10 @@ static bool spawn_capture(const char *path, char *const argv[], int fds[2],
         posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO) != 0 ||
         posix_spawn_file_actions_addclose(&actions, fds[0]) != 0 ||
         posix_spawn_file_actions_addclose(&actions, fds[1]) != 0 ||
-        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
-                                         O_RDONLY, 0) != 0 ||
+        (input_fd >= 0
+            ? posix_spawn_file_actions_adddup2(&actions, input_fd, STDIN_FILENO)
+            : posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
+                                               O_RDONLY, 0)) != 0 ||
         posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null",
                                          O_WRONLY, 0) != 0) {
         (void)posix_spawnattr_destroy(&attributes);
@@ -129,7 +131,7 @@ static void reap_after_kill(pid_t pid)
 }
 
 int krtsp_exec_capture(const char *path, char *const argv[], char *output,
-                       size_t capacity, int timeout_ms)
+                       size_t capacity, int timeout_ms, int input_fd)
 {
     int fds[2] = {-1, -1};
     pid_t pid;
@@ -167,7 +169,7 @@ int krtsp_exec_capture(const char *path, char *const argv[], char *output,
         errno = saved;
         return KRTSP_EXEC_ERROR;
     }
-    if (!spawn_capture(path, argv, fds, &pid)) {
+    if (!spawn_capture(path, argv, fds, &pid, input_fd)) {
         int saved = errno;
 
         (void)close(fds[0]);

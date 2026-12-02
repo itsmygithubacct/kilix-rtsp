@@ -17,8 +17,7 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
     const char *binary = getenv("KILIX_RTSP_FFPROBE");
     char *argv[32];
     size_t at = 0u;
-    char directory[] = "/tmp/kilix-rtsp-probe-XXXXXX";
-    char manifest[64] = "";
+    int input_fd = -1;
     int result;
 
     if (url == NULL || url[0] == '\0') {
@@ -38,15 +37,8 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
 
         krtsp_args_request_init(&request);
         request.url = url;
-        if (mkdtemp(directory) == NULL) {
-            return KRTSP_EXEC_ERROR;
-        }
-        (void)snprintf(manifest, sizeof(manifest), "%s/in.ffconcat",
-                       directory);
-        if (!krtsp_write_input_file(&request, manifest)) {
-            (void)rmdir(directory);
-            return KRTSP_EXEC_ERROR;
-        }
+        input_fd = krtsp_open_input(&request);
+        if (input_fd < 0) return KRTSP_EXEC_ERROR;
         argv[at++] = (char *)"-f";
         argv[at++] = (char *)"concat";
         argv[at++] = (char *)"-safe";
@@ -54,7 +46,7 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
         argv[at++] = (char *)"-protocol_whitelist";
         argv[at++] = (char *)"file,rtsp,rtsps,tcp,udp,rtp,tls,crypto";
         force_tcp = false;
-        url = manifest;
+        url = "/dev/stdin";
     }
     if (force_tcp) {
         argv[at++] = (char *)"-rtsp_transport";
@@ -63,7 +55,7 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
     /* A socket timeout is a socket option: the file protocol has none, and
      * ffprobe exits rather than ignoring an option it does not know.  So a
      * local recording could not be probed at all. */
-    if (manifest[0] == '\0' &&
+    if (input_fd < 0 &&
         (strncmp(url, "rtsp://", 7) == 0 || strncmp(url, "rtsps://", 8) == 0 ||
         strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0)) {
         argv[at++] = (char *)"-timeout";
@@ -84,10 +76,7 @@ int krtsp_run_ffprobe(const char *url, bool force_tcp, char *output,
     argv[at++] = (char *)url;
     argv[at] = NULL;
 
-    result = krtsp_exec_capture(binary, argv, output, capacity, timeout_ms);
-    if (manifest[0] != '\0') {
-        (void)unlink(manifest);
-        (void)rmdir(directory);
-    }
+    result = krtsp_exec_capture(binary, argv, output, capacity, timeout_ms, input_fd);
+    if (input_fd >= 0) close(input_fd);
     return result;
 }

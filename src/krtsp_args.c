@@ -32,7 +32,12 @@
  * order and the newest is presented.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "kilix_rtsp.h"
+#include "krtsp_exec.h"
+#include <stdlib.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -640,26 +645,18 @@ static bool quote_concat(const char *text, char *out, size_t capacity)
     return true;
 }
 
-bool krtsp_write_input_file(const krtsp_args_request *request,
-                            const char *path)
+static bool format_input(const krtsp_args_request *request, char *body, size_t size)
 {
     char escaped[KRTSP_ARGV_STORAGE_MAX];
     char quoted[KRTSP_ARGV_STORAGE_MAX * 2];
-    char temporary[4096];
-    char body[KRTSP_ARGV_STORAGE_MAX * 3];
     int printed;
-    int fd;
-    size_t length;
-    size_t written = 0u;
 
-    if (request == NULL || request->url == NULL || path == NULL) {
-        return false;
-    }
+    if (request == NULL || request->url == NULL) return false;
     if (!krtsp_url_escape_password(request->url, escaped, sizeof(escaped)) ||
         !quote_concat(escaped, quoted, sizeof(quoted))) {
         return false;
     }
-    printed = snprintf(body, sizeof(body),
+    printed = snprintf(body, size,
                        "ffconcat version 1.0\n"
                        "file %s\n"
                        "option user_agent kilix-rtsp/%d.%d.%d\n"
@@ -668,9 +665,61 @@ bool krtsp_write_input_file(const krtsp_args_request *request,
                        quoted, KILIX_RTSP_VERSION_MAJOR,
                        KILIX_RTSP_VERSION_MINOR, KILIX_RTSP_VERSION_PATCH,
                        request->legacy_timeout_flag ? "stimeout" : "timeout");
-    if (printed < 0 || (size_t)printed >= sizeof(body)) {
-        return false;
+    return printed >= 0 && (size_t)printed < size;
+}
+
+static bool write_input(int fd, const char *body)
+{
+    size_t length = strlen(body);
+    size_t written = 0u;
+
+    while (written < length) {
+        const ssize_t step = write(fd, body + written, length - written);
+
+        if (step < 0 && errno == EINTR) {
+            continue;
+        }
+        if (step <= 0) {
+            return false;
+        }
+        written += (size_t)step;
     }
+    return true;
+}
+
+/* Unlink the empty file before writing any credentials. Only the owning
+ * process and its explicitly selected child retain a descriptor. */
+int krtsp_open_input(const krtsp_args_request *request)
+{
+    char body[KRTSP_ARGV_STORAGE_MAX * 3];
+    char temporary[] = "/tmp/krtsp-input-XXXXXX";
+    int fd;
+
+    if (!format_input(request, body, sizeof(body))) return -1;
+    fd = mkostemp(temporary, O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (unlink(temporary) != 0 || !write_input(fd, body) ||
+        lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (fd <= STDERR_FILENO) {
+        int moved = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        close(fd);
+        return moved;
+    }
+    return fd;
+}
+
+bool krtsp_write_input_file(const krtsp_args_request *request,
+                            const char *path)
+{
+    char temporary[4096];
+    char body[KRTSP_ARGV_STORAGE_MAX * 3];
+    int printed;
+    int fd;
+
+    if (path == NULL || !format_input(request, body, sizeof(body))) return false;
     printed = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
     if (printed < 0 || (size_t)printed >= sizeof(temporary)) {
         return false;
@@ -680,21 +729,8 @@ bool krtsp_write_input_file(const krtsp_args_request *request,
     if (fd < 0) {
         return false;
     }
-    length = strlen(body);
-    while (written < length) {
-        const ssize_t step = write(fd, body + written, length - written);
-
-        if (step < 0 && errno == EINTR) {
-            continue;
-        }
-        if (step <= 0) {
-            (void)close(fd);
-            (void)unlink(temporary);
-            return false;
-        }
-        written += (size_t)step;
-    }
-    if (close(fd) != 0 || rename(temporary, path) != 0) {
+    bool ok = write_input(fd, body);
+    if (close(fd) != 0 || !ok || rename(temporary, path) != 0) {
         (void)unlink(temporary);
         return false;
     }

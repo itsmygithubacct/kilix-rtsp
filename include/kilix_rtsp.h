@@ -196,7 +196,7 @@ typedef struct krtsp_args_request {
     const char *segment_list;
 
     /*
-     * Private input manifest written by krtsp_write_input_file().
+     * Private input manifest path, including /dev/stdin for anonymous input.
      *
      * When set, the camera URL is not placed on the command line: ffmpeg
      * reads it from this ffconcat file instead, together with the RTSP
