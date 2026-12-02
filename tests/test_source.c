@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <errno.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -825,6 +826,54 @@ static bool test_open_segment_progress(void)
     return true;
 }
 
+static bool test_writer_lifetime(void)
+{
+#ifdef __linux__
+    char dir[256], logfile[512], line[256];
+    int status = 0;
+    pid_t writer = 0;
+    CHECK(make_record_dir(dir, sizeof(dir), "parent"));
+    snprintf(logfile, sizeof(logfile), "%s/runs", dir);
+    pid_t parent = fork();
+    CHECK(parent >= 0);
+    if (parent == 0) {
+        krtsp_source_options opt;
+        krtsp_source *source;
+        base_options(&opt);
+        opt.roles = KRTSP_ROLE_RECORD;
+        opt.record_dir = dir;
+        configure_fake("normal", 900, 10);
+        setenv("FAKE_FFMPEG_LOG", logfile, 1);
+        if (!krtsp_source_start(&source, "fixture", &opt)) _exit(2);
+        for (int i = 0; i < 100 && !file_contains(logfile, "pid="); i++) sleep_ms(20);
+        _exit(file_contains(logfile, "pid=") ? 0 : 3);
+    }
+    CHECK(waitpid(parent, &status, 0) == parent && WIFEXITED(status) && !WEXITSTATUS(status));
+    FILE *log = fopen(logfile, "r");
+    long pid;
+    CHECK(log && fgets(line, sizeof(line), log));
+    fclose(log);
+    CHECK(strstr(line, "pid=") && sscanf(strstr(line, "pid="), "pid=%ld", &pid) == 1);
+    writer = (pid_t)pid;
+    char proc[64];
+    snprintf(proc, sizeof(proc), "/proc/%ld/stat", (long)writer);
+    bool ended = false;
+    for (int i = 0; i < 100 && !ended; i++) {
+        FILE *file = fopen(proc, "r");
+        if (!file) { ended = true; break; }
+        if (fgets(line, sizeof(line), file)) {
+            char *end = strrchr(line, ')');
+            ended = end && end[1] == ' ' && end[2] == 'Z';
+        }
+        fclose(file);
+        if (!ended) sleep_ms(20);
+    }
+    remove_tree(dir);
+    CHECK(ended);
+#endif
+    return true;
+}
+
 typedef bool (*test_function)(void);
 
 typedef struct test_case {
@@ -836,6 +885,7 @@ int
 main(void)
 {
     static const test_case tests[] = {
+        {"writer lifetime", test_writer_lifetime},
         {"open segment progress", test_open_segment_progress},
         {"private diagnostics", test_private_diagnostics},
         {"default local source does not seek", test_default_local_source_does_not_seek},
