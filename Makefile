@@ -146,7 +146,7 @@ $(FAKE_DETECTOR): tests/fake_detector.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) $< -lm -o $@
 
 $(BUILD_DIR)/test-buffer: override LDLIBS += -Wl,--wrap=statvfs
-$(BUILD_DIR)/test-buffer: override LDLIBS += -Wl,--wrap=opendir
+$(BUILD_DIR)/test-buffer: override LDLIBS += -Wl,--wrap=fdopendir
 $(BUILD_DIR)/test-source: override LDLIBS += -Wl,--wrap=pthread_create
 
 $(BUILD_DIR)/test-%: tests/test_%.c $(STATIC_LIB) | $(BUILD_DIR)

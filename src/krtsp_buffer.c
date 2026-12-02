@@ -15,6 +15,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <limits.h>
 #include <signal.h>
@@ -252,9 +253,31 @@ static int compare_segments(const void *left, const void *right)
 }
 
 /* The whole set, unbounded, so pruning can see every file. */
-static krtsp_segment *scan_all(const char *dir, size_t *count)
+static DIR *open_segments(const char *path)
 {
-    DIR *handle = opendir(dir);
+    char parent[PATH_MAX];
+    if (!path || !*path) return NULL;
+    if (snprintf(parent, sizeof(parent), "%s", path) >= (int)sizeof(parent))
+        return NULL;
+    size_t n = strlen(parent);
+    while (n > 1 && parent[n-1] == '/') parent[--n] = '\0';
+    char *leaf = strrchr(parent, '/');
+    int parentfd = AT_FDCWD;
+    if (leaf) {
+        *leaf++ = '\0';
+        parentfd = open(parent[0] ? parent : "/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (parentfd < 0) return NULL;
+    } else leaf = parent;
+    int fd = openat(parentfd, *leaf ? leaf : ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parentfd != AT_FDCWD) close(parentfd);
+    if (fd < 0) return NULL;
+    DIR *result = fdopendir(fd);
+    if (!result) close(fd);
+    return result;
+}
+
+static krtsp_segment *scan_all(DIR *handle, size_t *count)
+{
     struct dirent *entry;
     krtsp_segment *found = NULL;
     size_t used = 0u;
@@ -268,11 +291,10 @@ static krtsp_segment *scan_all(const char *dir, size_t *count)
         errno = 0;
         entry = readdir(handle);
         if (!entry) {
-            if (errno) { free(found); closedir(handle); return NULL; }
+            if (errno) { free(found); return NULL; }
             break;
         }
         krtsp_segment segment;
-        char path[PATH_MAX];
         struct stat info;
         time_t start;
 
@@ -280,9 +302,8 @@ static krtsp_segment *scan_all(const char *dir, size_t *count)
             !segment_start(entry->d_name, &start)) {
             continue;
         }
-        if (snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name) >=
-                (int)sizeof(path) ||
-            lstat(path, &info) != 0 || !S_ISREG(info.st_mode)) {
+        if (fstatat(dirfd(handle), entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(info.st_mode)) {
             continue;
         }
         (void)snprintf(segment.name, sizeof(segment.name), "%s",
@@ -295,7 +316,6 @@ static krtsp_segment *scan_all(const char *dir, size_t *count)
 
             if (grown == NULL) {
                 free(found);
-                closedir(handle);
                 return NULL;
             }
             found = grown;
@@ -303,7 +323,6 @@ static krtsp_segment *scan_all(const char *dir, size_t *count)
         }
         found[used++] = segment;
     }
-    (void)closedir(handle);
     if (used > 1u) {
         qsort(found, used, sizeof(*found), compare_segments);
     }
@@ -321,7 +340,10 @@ size_t krtsp_segments_scan(const char *dir, krtsp_segment *out,
     if (dir == NULL || out == NULL || capacity == 0u) {
         return 0u;
     }
-    all = scan_all(dir, &count);
+    DIR *handle = open_segments(dir);
+    if (!handle) return 0;
+    all = scan_all(handle, &count);
+    closedir(handle);
     if (all == NULL) {
         return 0u;
     }
@@ -338,11 +360,15 @@ krtsp_segment *krtsp_refresh_segments(const char *dir, const krtsp_buffer_plan *
 {
     size_t count = 0u;
     uint64_t total = 0u;
-    krtsp_segment *all = scan_all(dir, &count);
+    DIR *handle = open_segments(dir);
+    krtsp_segment *all = scan_all(handle, &count);
     *kept = count;
     *bytes = 0u;
     *removed = 0u;
-    if (!all) return NULL;
+    if (!all) {
+        if (handle) closedir(handle);
+        return NULL;
+    }
     *kept = 0u;
     for (size_t index = 0u; index < count; ++index) {
         total += all[index].bytes;
@@ -359,17 +385,16 @@ krtsp_segment *krtsp_refresh_segments(const char *dir, const krtsp_buffer_plan *
         bool too_big = total > limit;
         bool too_old = plan->max_seconds != 0u && now > all[index].start &&
                        (uint64_t)(now - all[index].start) > plan->max_seconds;
-        char path[PATH_MAX];
 
         if (count - index > keep_newest && (too_big || too_old) &&
-            snprintf(path, sizeof(path), "%s/%s", dir, all[index].name) < (int)sizeof(path) &&
-            unlink(path) == 0) {
+            unlinkat(dirfd(handle), all[index].name, 0) == 0) {
             total -= all[index].bytes;
             ++*removed;
         } else {
             all[(*kept)++] = all[index];
         }
     }
+    closedir(handle);
     *bytes = total;
     return all;
 }
@@ -413,20 +438,29 @@ bool krtsp_segments_locate(
 
 /* ------------------------------ directories ----------------------------- */
 
-static bool buffer_root(char *out, size_t capacity)
+static int private_directory_at(int parent, const char *name)
+{
+    if (mkdirat(parent, name, 0700) != 0 && errno != EEXIST) return -1;
+    int fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) != 0 || st.st_uid != geteuid() ||
+                     (st.st_mode & 0777) != 0700)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int buffer_root(char *out, size_t capacity)
 {
     char cache[PATH_MAX];
-
-    if (!krtsp_paths_dir("cache", cache, sizeof(cache))) {
-        return false;
-    }
-    if (snprintf(out, capacity, "%s/buffer", cache) >= (int)capacity) {
-        return false;
-    }
-    if (mkdir(out, 0700) != 0 && errno != EEXIST) {
-        return false;
-    }
-    return true;
+    if (!krtsp_paths_dir("cache", cache, sizeof(cache)) ||
+        snprintf(out, capacity, "%s/buffer", cache) >= (int)capacity) return -1;
+    int cachefd = open(cache, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    if (cachefd < 0) return -1;
+    int root = private_directory_at(cachefd, "buffer");
+    close(cachefd);
+    return root;
 }
 
 bool krtsp_buffer_dir_make(const char *label, char *out, size_t capacity)
@@ -435,7 +469,7 @@ bool krtsp_buffer_dir_make(const char *label, char *out, size_t capacity)
     char clean[KRTSP_NAME_MAX];
     size_t length = 0u;
 
-    if (label == NULL || out == NULL || !buffer_root(root, sizeof(root))) {
+    if (label == NULL || out == NULL || capacity == 0) {
         return false;
     }
     for (; label[length] != '\0' && length < sizeof(clean) - 1u; ++length) {
@@ -448,45 +482,58 @@ bool krtsp_buffer_dir_make(const char *label, char *out, size_t capacity)
     if (length == 0u || strcmp(clean, ".") == 0 || strcmp(clean, "..") == 0) {
         (void)snprintf(clean, sizeof(clean), "camera");
     }
-    if (snprintf(out, capacity, "%s/%s.%ld", root, clean, (long)getpid()) >=
-        (int)capacity) {
-        return false;
-    }
-    if (mkdir(out, 0700) != 0 && errno != EEXIST) {
-        return false;
-    }
+    out[0] = '\0';
+    int rootfd = buffer_root(root, sizeof(root));
+    if (rootfd < 0) return false;
+    char leaf[KRTSP_NAME_MAX + 32];
+    snprintf(leaf, sizeof(leaf), "%s.%ld", clean, (long)getpid());
+    int child = -1;
+    if (snprintf(out, capacity, "%s/%s", root, leaf) < (int)capacity)
+        child = private_directory_at(rootfd, leaf);
+    close(rootfd);
+    if (child < 0) { out[0] = '\0'; return false; }
+    close(child);
     return true;
+}
+
+static bool remove_buffer_at(int parent, const char *leaf)
+{
+    int child = openat(parent, leaf, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    if (child < 0) return false;
+    struct stat opened, named;
+    if (fstat(child, &opened) != 0 || opened.st_uid != geteuid() ||
+        (opened.st_mode & 0777) != 0700) { close(child); return false; }
+    DIR *handle = fdopendir(child);
+    if (!handle) { close(child); return false; }
+    struct dirent *entry;
+    while ((entry = readdir(handle)) != NULL) {
+        struct stat st;
+        time_t start;
+        if ((segment_start(entry->d_name, &start) || !strcmp(entry->d_name, ".segments") ||
+             !strcmp(entry->d_name, ".segments.tmp")) &&
+            fstatat(child, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode))
+            (void)unlinkat(child, entry->d_name, 0);
+    }
+    bool removed = fstatat(parent, leaf, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+                   opened.st_dev == named.st_dev && opened.st_ino == named.st_ino &&
+                   unlinkat(parent, leaf, AT_REMOVEDIR) == 0;
+    closedir(handle);
+    return removed;
 }
 
 void krtsp_buffer_dir_remove(const char *dir)
 {
-    DIR *handle;
-    struct dirent *entry;
-
-    if (dir == NULL || dir[0] == '\0') {
-        return;
+    char root[PATH_MAX];
+    if (!dir || !*dir) return;
+    int parent = buffer_root(root, sizeof(root));
+    if (parent < 0) return;
+    size_t len = strlen(root);
+    if (!strncmp(dir, root, len) && dir[len] == '/') {
+        const char *leaf = dir + len + 1;
+        if (*leaf && strcmp(leaf, ".") && strcmp(leaf, "..") && !strchr(leaf, '/'))
+            (void)remove_buffer_at(parent, leaf);
     }
-    handle = opendir(dir);
-    if (handle == NULL) {
-        return;
-    }
-    while ((entry = readdir(handle)) != NULL) {
-        char path[PATH_MAX];
-        struct stat info;
-
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 ||
-            snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name) >=
-                (int)sizeof(path)) {
-            continue;
-        }
-        /* Regular files only: this is our own scratch, and a symlink or a
-         * nested directory in it is not ours to follow. */
-        if (lstat(path, &info) == 0 && S_ISREG(info.st_mode)) {
-            (void)unlink(path);
-        }
-    }
-    (void)closedir(handle);
-    (void)rmdir(dir);
+    close(parent);
 }
 
 size_t krtsp_buffer_sweep(void)
@@ -496,25 +543,26 @@ size_t krtsp_buffer_sweep(void)
     struct dirent *entry;
     size_t removed = 0u;
 
-    if (!buffer_root(root, sizeof(root))) {
+    int rootfd = buffer_root(root, sizeof(root));
+    if (rootfd < 0) {
         return 0u;
     }
-    handle = opendir(root);
+    handle = fdopendir(rootfd);
     if (handle == NULL) {
+        close(rootfd);
         return 0u;
     }
     while ((entry = readdir(handle)) != NULL) {
         const char *dot = strrchr(entry->d_name, '.');
         char *end = NULL;
         long pid;
-        char path[PATH_MAX];
 
         if (dot == NULL || dot[1] == '\0') {
             continue;
         }
         errno = 0;
         pid = strtol(dot + 1, &end, 10);
-        if (errno != 0 || *end != '\0' || pid <= 0) {
+        if (errno != 0 || *end != '\0' || pid <= 0 || pid > INT_MAX) {
             continue;
         }
         /* ESRCH is the only answer that means "gone"; EPERM means it
@@ -522,9 +570,7 @@ size_t krtsp_buffer_sweep(void)
         if (kill((pid_t)pid, 0) == 0 || errno != ESRCH) {
             continue;
         }
-        if (snprintf(path, sizeof(path), "%s/%s", root, entry->d_name) <
-            (int)sizeof(path)) {
-            krtsp_buffer_dir_remove(path);
+        if (remove_buffer_at(rootfd, entry->d_name)) {
             ++removed;
         }
     }
