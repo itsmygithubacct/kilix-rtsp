@@ -251,6 +251,12 @@ int main(int argc, char **argv)
         }
     }
 
+    if (strcmp(mode, "diagnostic") == 0) {
+        for (int i = 0; i < 4075; i++) fputc(' ', stderr);
+        fprintf(stderr, "https://cam1:%s@example.invalid/test\n", "fixture-private");
+        fputs("public diagnostic\n", stderr);
+        return 1;
+    }
     if (strcmp(mode, "startfail") == 0) {
         (void)fprintf(stderr, "fake-ffmpeg: refusing to start\n");
         return 1;

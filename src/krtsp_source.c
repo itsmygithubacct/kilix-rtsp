@@ -477,46 +477,31 @@ typedef struct stderr_relay {
 static void *relay_stderr(void *argument)
 {
     stderr_relay *relay = argument;
-    char line[4096 + 64];
+    char line[4096], input[4096], safe[8192];
     size_t used = 0u;
+    bool discard = false;
 
     for (;;) {
-        const ssize_t got = read(relay->in, line + used,
-                                 sizeof(line) - 64u - 1u - used);
-        size_t start = 0u;
-
-        if (got < 0 && errno == EINTR) {
-            continue;
-        }
-        if (got <= 0) {
-            break;
-        }
-        used += (size_t)got;
-        line[used] = '\0';
-        for (size_t i = 0u; i < used; i++) {
-            if (line[i] == '\n' || i + 1u == sizeof(line) - 64u - 1u) {
-                char piece[sizeof(line)];
-                char safe[sizeof(line) * 2u];
-                const size_t length = i + 1u - start;
-
-                memcpy(piece, line + start, length);
-                piece[length] = '\0';
-                if (krtsp_redact_text(piece, safe, sizeof(safe))) {
+        ssize_t got = read(relay->in, input, sizeof(input));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        for (ssize_t i = 0; i < got; i++) {
+            char c = input[i];
+            if (used == sizeof(line) - 1u || c == '\0') discard = true;
+            if (!discard) line[used++] = c;
+            if (c == '\n') {
+                line[used] = '\0';
+                if (!discard && krtsp_redact_text(line, safe, sizeof(safe)))
                     (void)!write(relay->out, safe, strlen(safe));
-                }
-                start = i + 1u;
+                used = 0u;
+                discard = false;
             }
         }
-        memmove(line, line + start, used - start);
-        used -= start;
     }
-    if (used > 0u) {
-        char safe[sizeof(line) * 2u];
-
+    if (!discard && used) {
         line[used] = '\0';
-        if (krtsp_redact_text(line, safe, sizeof(safe))) {
+        if (krtsp_redact_text(line, safe, sizeof(safe)))
             (void)!write(relay->out, safe, strlen(safe));
-        }
     }
     (void)close(relay->in);
     (void)close(relay->out);
@@ -525,8 +510,8 @@ static void *relay_stderr(void *argument)
 }
 
 /* Replace *err_fd with the write end of a pipe whose reader masks
- * passwords.  On failure the original descriptor is left in place. */
-static void start_stderr_relay(int *err_fd)
+ * passwords.  The caller owns the original descriptor on failure. */
+static bool start_stderr_relay(int *err_fd)
 {
     int fds[2];
     stderr_relay *relay;
@@ -535,7 +520,7 @@ static void start_stderr_relay(int *err_fd)
     int write_end;
 
     if (!pipe_cloexec(fds)) {
-        return;
+        return false;
     }
     relay = malloc(sizeof(*relay));
     write_end = fcntl(fds[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
@@ -547,21 +532,22 @@ static void start_stderr_relay(int *err_fd)
         }
         (void)close(fds[0]);
         (void)close(fds[1]);
-        return;
+        return false;
     }
     (void)close(fds[1]);
     relay->in = fds[0];
     relay->out = *err_fd;
-    (void)pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&thread, &attributes, relay_stderr, relay) != 0) {
+    if (pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED) != 0 ||
+        pthread_create(&thread, &attributes, relay_stderr, relay) != 0) {
         (void)pthread_attr_destroy(&attributes);
         (void)close(fds[0]);
         (void)close(write_end);
         free(relay);
-        return;
+        return false;
     }
     (void)pthread_attr_destroy(&attributes);
     *err_fd = write_end;
+    return true;
 }
 
 static pid_t spawn_child(krtsp_source *source, int *read_fd)
@@ -606,8 +592,10 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
         goto fail;
     }
     err_fd = open_log_fd(source->options.log_path);
-    if (err_fd >= 0) {
-        start_stderr_relay(&err_fd);
+    if (err_fd >= 0 && source->options.log_path != NULL &&
+        !start_stderr_relay(&err_fd)) {
+        (void)close(err_fd);
+        err_fd = open_log_fd(NULL);
     }
     if (err_fd < 0 || posix_spawn_file_actions_init(&actions) != 0) {
         goto fail;
