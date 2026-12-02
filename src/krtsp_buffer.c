@@ -50,6 +50,7 @@ static bool multiply_checked(double value, uint64_t unit, uint64_t *out)
         return false;
     }
     *out = (uint64_t)product;
+    if (product > 0.0 && *out == 0u) *out = 1u;
     return true;
 }
 
@@ -341,8 +342,16 @@ size_t krtsp_segments_prune(
     for (size_t index = 0u; index < count; ++index) {
         total += all[index].bytes;
     }
+    uint64_t limit = plan->max_bytes;
+    uint64_t available, disk_size;
+    if (plan->reserve_bytes && krtsp_buffer_disk(dir, &available, &disk_size) &&
+        available < plan->reserve_bytes) {
+        uint64_t deficit = plan->reserve_bytes - available;
+        uint64_t allowed = deficit < total ? total - deficit : 0;
+        if (allowed < limit) limit = allowed;
+    }
     for (size_t index = 0u; index + keep_newest < count; ++index) {
-        bool too_big = total > plan->max_bytes;
+        bool too_big = total > limit;
         bool too_old = plan->max_seconds != 0u && now > all[index].start &&
                        (uint64_t)(now - all[index].start) > plan->max_seconds;
         char path[PATH_MAX];
