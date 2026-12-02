@@ -37,6 +37,7 @@
 #include "krtsp_exec.h"
 #include "krtsp_source_internal.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -809,19 +810,82 @@ static int next_backoff(int current, int maximum)
     return current > maximum / 2 ? maximum : current * 2;
 }
 
-static bool roles_were_stable(const krtsp_source *source, long long now)
+/* The segment list advances only at a keyframe. On Linux the child exposes
+ * its open output, even under a custom hierarchical pattern. Observe its
+ * size without walking the archive or treating decoder traffic as writes. */
+typedef struct writer_position {
+    dev_t device;
+    ino_t inode;
+    off_t size;
+} writer_position;
+
+static bool writer_advanced(pid_t pid, const char *directory, writer_position *last)
+{
+#ifdef __linux__
+    char proc[64], path[PATH_MAX], target[PATH_MAX];
+    struct dirent *entry;
+    size_t len = strlen(directory);
+    bool changed = false;
+
+    if (len == 0) return false;
+    snprintf(proc, sizeof(proc), "/proc/%ld/fd", (long)pid);
+    DIR *fds = opendir(proc);
+    if (fds == NULL) return false;
+    while ((entry = readdir(fds)) != NULL) {
+        struct stat st;
+        ssize_t used;
+        if (entry->d_name[0] == '.' ||
+            snprintf(path, sizeof(path), "%s/%s", proc, entry->d_name) >= (int)sizeof(path))
+            continue;
+        used = readlink(path, target, sizeof(target)-1u);
+        if (used <= 0 || (size_t)used >= sizeof(target)-1u) continue;
+        target[used] = '\0';
+        if (strncmp(target, directory, len) != 0 ||
+            (directory[len-1] != '/' && target[len] != '/') ||
+            strncmp(strrchr(target, '/')+1, ".segments", 9) == 0 ||
+            stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
+            continue;
+        char info[128], line[128];
+        int flags = 0;
+        if (snprintf(info, sizeof(info), "/proc/%ld/fdinfo/%s", (long)pid,
+                     entry->d_name) >= (int)sizeof(info)) continue;
+        FILE *file = fopen(info, "r");
+        if (!file) continue;
+        while (fgets(line, sizeof(line), file)) {
+            unsigned value;
+            if (sscanf(line, "flags: %o", &value) == 1) {
+                flags = (int)value;
+                break;
+            }
+        }
+        fclose(file);
+        if ((flags & O_ACCMODE) == O_RDONLY) continue;
+        changed = last->inode != st.st_ino || last->device != st.st_dev ||
+                  last->size != st.st_size;
+        *last = (writer_position){st.st_dev, st.st_ino, st.st_size};
+        break;
+    }
+    closedir(fds);
+    return changed;
+#else
+    (void)pid; (void)directory; (void)last;
+    return false;
+#endif
+}
+
+static bool roles_were_stable(const krtsp_source *source)
 {
     if ((source->roles & (unsigned)KRTSP_ROLE_DECODE) != 0u) {
         long long since = atomic_load(&source->decode_online_since_ms);
 
-        if (since <= 0 || now - since < source->options.stable_ms) {
+        if (since <= 0 || atomic_load(&source->last_frame_ms) - since < source->options.stable_ms) {
             return false;
         }
     }
     if ((source->roles & (unsigned)KRTSP_ROLE_RECORD) != 0u) {
         long long since = atomic_load(&source->record_online_since_ms);
 
-        if (since <= 0 || now - since < source->options.stable_ms) {
+        if (since <= 0 || atomic_load(&source->segment_seen_ms) - since < source->options.stable_ms) {
             return false;
         }
     }
@@ -839,6 +903,10 @@ static void *supervisor_main(void *argument)
         pid_t pid;
         long long started;
         bool stalled = false;
+        writer_position position = {0};
+        char output_dir[PATH_MAX] = "";
+        if (source->options.record_dir && !realpath(source->options.record_dir, output_dir))
+            output_dir[0] = '\0';
 
         set_role_status(source, KRTSP_STARTING);
         atomic_store(&source->decode_online_since_ms, 0);
@@ -945,7 +1013,8 @@ static void *supervisor_main(void *argument)
                      * intolerant of a dead sink. */
                     segment_stall = (long long)seconds * 3000;
                 }
-                if (mtime != 0 && mtime != source->segment_mtime_ns) {
+                if ((mtime != 0 && mtime != source->segment_mtime_ns) ||
+                    writer_advanced(pid, output_dir, &position)) {
                     long long not_online = 0;
 
                     source->segment_mtime_ns = mtime;
@@ -980,6 +1049,10 @@ static void *supervisor_main(void *argument)
                 atomic_fetch_add(&source->stalls, 1ull);
                 stalled = true;
                 break;
+            }
+            if (roles_were_stable(source)) {
+                backoff = source->options.backoff_min_ms;
+                atomic_store(&source->consecutive_failures, 0);
             }
         }
 
@@ -1030,9 +1103,9 @@ static void *supervisor_main(void *argument)
         /* Reset the backoff only after a sustained online period.  On the
          * first frame instead, a camera that delivers one frame and dies
          * would spin in a tight restart loop forever. */
-        if (!stalled && roles_were_stable(source, monotonic_ms())) {
+        if (roles_were_stable(source)) {
             backoff = source->options.backoff_min_ms;
-            atomic_store(&source->consecutive_failures, 0);
+            atomic_store(&source->consecutive_failures, stalled ? 1 : 0);
         } else {
             atomic_fetch_add(&source->consecutive_failures, 1);
         }

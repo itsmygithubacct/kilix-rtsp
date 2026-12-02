@@ -1,5 +1,6 @@
 /* Run the library's generated FFmpeg arguments on a local integration fixture. */
 #include "kilix_rtsp.h"
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -9,6 +10,24 @@ int main(int argc, char **argv)
     char *args[KRTSP_ARGV_MAX];
     char storage[KRTSP_ARGV_STORAGE_MAX];
 
+    if (argc == 4 && strcmp(argv[1], "--watch") == 0) {
+        krtsp_source_options opts;
+        krtsp_source *source;
+        krtsp_source_stats stats = {0};
+        krtsp_source_options_init(&opts);
+        opts.roles = KRTSP_ROLE_RECORD;
+        opts.record_dir = argv[3];
+        opts.segment_seconds = 1;
+        opts.segment_stall_ms = 1500;
+        opts.grace_ms = 0;
+        if (!krtsp_source_start(&source, argv[2], &opts)) return 1;
+        sleep(5);
+        krtsp_source_get_stats(source, &stats);
+        bool healthy = krtsp_source_status(source) == KRTSP_ONLINE && stats.stalls == 0;
+        krtsp_source_stop(source);
+        if (!healthy) fputs("healthy long GOP interrupted\n", stderr);
+        return healthy ? 0 : 1;
+    }
     if (argc != 3 && argc != 2) {
         return 2;
     }

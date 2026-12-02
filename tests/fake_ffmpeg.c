@@ -281,6 +281,22 @@ int main(int argc, char **argv)
         }
     }
 
+    if (strcmp(mode, "open-segment") == 0 && segment_list) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s", segment_list);
+        char *leaf = strrchr(path, '/');
+        if (!leaf || (size_t)(leaf-path) + 10 >= sizeof(path)) return 2;
+        strcpy(leaf + 1, "open.mkv");
+        FILE *output = fopen(path, "wb");
+        if (!output) return 2;
+        /* One long GOP: the manifest stays unchanged while packets land. */
+        for (int i = 0; i < 28; i++) {
+            fputc('x', output);
+            fflush(output);
+            sleep_ms(100);
+        }
+        for (;;) sleep_ms(1000);
+    }
     if (width <= 0 || height <= 0) {
         return 2;
     }

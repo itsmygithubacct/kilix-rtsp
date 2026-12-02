@@ -379,6 +379,14 @@ size_t krtsp_build_argv(
         push_arg(&writer, "copy");
         push_arg(&writer, "-f");
         push_arg(&writer, "segment");
+        /* Make progress observable between keyframes even on quiet,
+         * low-bitrate streams. Raw packet flush alone cannot close a
+         * buffered Matroska cluster. */
+        const char *extension = strrchr(pattern, '.');
+        push_arg(&writer, "-segment_format_options");
+        push_arg(&writer, extension && strcasecmp(extension, ".mkv") == 0
+                            ? "cluster_time_limit=500:flush_packets=1"
+                            : "flush_packets=1");
         push_arg(&writer, "-segment_time");
         push_format(&writer, "%d", seconds);
         /* Each segment starts at zero, so a file is playable alone rather
