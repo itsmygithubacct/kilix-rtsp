@@ -15,3 +15,7 @@ mkdir "$dir/long"
 ffmpeg -nostdin -v error -f lavfi -i testsrc2=s=64x48:r=10:d=12 \
     -c:v mpeg4 -g 100 -sc_threshold 0 -threads 1 "$dir/long.mkv"
 "$fixture" --watch "$dir/long.mkv" "$dir/long"
+if command -v ffprobe >/dev/null; then
+    ffprobe -v error -select_streams v:0 -show_packets -show_entries packet=dts \
+        -of csv=p=0 "$dir"/rec/*.mkv | awk 'NR == 1 && $1 != 0 {exit 1} NR > 1 && $1 < last {exit 1} {last=$1} END {if (!NR) exit 1}'
+fi

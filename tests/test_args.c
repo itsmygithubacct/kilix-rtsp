@@ -86,13 +86,14 @@ test_defaults(void)
      * one of them eventually. */
     CHECK(has_pair(count, "-rtsp_transport", "tcp"));
     CHECK(has_pair(count, "-timeout", "10000000"));
-    CHECK(has_pair(count, "-fflags", "+genpts+discardcorrupt"));
+    CHECK(has_pair(count, "-fflags", "+genpts+discardcorrupt+nobuffer"));
+    CHECK(count_arg(count, "-fflags") == 1u);
     CHECK(has_pair(count, "-avoid_negative_ts", "make_zero"));
     CHECK(has_pair(count, "-threads", "2"));
     CHECK(has_arg(count, "-nostdin"));
 
     /* Display, not recording: low latency on, no wallclock timestamps. */
-    CHECK(has_pair(count, "-fflags", "nobuffer"));
+
     CHECK(has_pair(count, "-flags", "low_delay"));
     CHECK(!has_arg(count, "-use_wallclock_as_timestamps"));
 
@@ -526,6 +527,17 @@ test_record_role_adds_a_copy_sink(void)
     count = build(&request);
     CHECK(count > 0u);
 
+    size_t shifts = 0u;
+    bool input = false, after_raw = false;
+    for (size_t i = 0; i < count; i++) {
+        if (!strcmp(argv[i], "-i")) input = true;
+        if (!strcmp(argv[i], "-")) after_raw = true;
+        if (!strcmp(argv[i], "-avoid_negative_ts")) {
+            CHECK(input && (shifts == 0u || after_raw));
+            shifts++;
+        }
+    }
+    CHECK(shifts == 2u);
     /* Both sinks on one input: the decode pipe survives untouched... */
     CHECK(has_pair(count, "-f", "rawvideo"));
     CHECK(has_arg(count, "-"));

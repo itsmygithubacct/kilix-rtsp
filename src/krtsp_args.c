@@ -257,16 +257,14 @@ size_t krtsp_build_argv(
          */
         push_arg(&writer, "-re");
     }
-    push_arg(&writer, "-avoid_negative_ts");
-    push_arg(&writer, "make_zero");
-    push_arg(&writer, "-fflags");
-    push_arg(&writer, "+genpts+discardcorrupt");
     /* Keep probe packets for replay and stream copy: they may contain the
      * only keyframe in the segment. Low latency is for live views only. */
-    if (request->low_latency && network_input &&
-        roles == (unsigned)KRTSP_ROLE_DECODE) {
-        push_arg(&writer, "-fflags");
-        push_arg(&writer, "nobuffer");
+    bool low_latency = request->low_latency && network_input &&
+                       roles == (unsigned)KRTSP_ROLE_DECODE;
+    push_arg(&writer, "-fflags");
+    push_arg(&writer, low_latency ? "+genpts+discardcorrupt+nobuffer"
+                                  : "+genpts+discardcorrupt");
+    if (low_latency) {
         push_arg(&writer, "-flags");
         push_arg(&writer, "low_delay");
     }
@@ -296,6 +294,8 @@ size_t krtsp_build_argv(
      * asked.
      */
     if ((roles & (unsigned)KRTSP_ROLE_DECODE) != 0u) {
+    push_arg(&writer, "-avoid_negative_ts");
+    push_arg(&writer, "make_zero");
     push_arg(&writer, "-an");
     push_arg(&writer, "-f");
     push_arg(&writer, "rawvideo");
@@ -391,6 +391,8 @@ size_t krtsp_build_argv(
         push_format(&writer, "%d", seconds);
         /* Each segment starts at zero, so a file is playable alone rather
          * than only as part of the sequence that preceded it. */
+        push_arg(&writer, "-avoid_negative_ts");
+        push_arg(&writer, "make_zero");
         push_arg(&writer, "-reset_timestamps");
         push_arg(&writer, "1");
         push_arg(&writer, "-strftime");
