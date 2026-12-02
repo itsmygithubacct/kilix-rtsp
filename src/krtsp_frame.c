@@ -537,6 +537,19 @@ bool krtsp_frame_init_shared(krtsp_frame **out, const char *name, int width,
         free(frame);
         return false;
     }
+    /* ftruncate only sets the logical size on tmpfs. Reserve every page
+     * before the first store so a full filesystem returns ENOSPC here. */
+    int reserve_error;
+    do {
+        reserve_error = posix_fallocate(fd, 0, (off_t)map_size);
+    } while (reserve_error == EINTR);
+    if (reserve_error != 0) {
+        (void)shm_unlink(frame->name);
+        (void)close(fd);
+        free(frame);
+        errno = reserve_error;
+        return false;
+    }
     mapping = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mapping == MAP_FAILED) {
         (void)shm_unlink(frame->name);
