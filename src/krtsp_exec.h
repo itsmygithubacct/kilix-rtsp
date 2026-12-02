@@ -2,6 +2,10 @@
 #define KRTSP_EXEC_H
 
 #include <stddef.h>
+#include "kilix_rtsp.h"
+
+int krtsp_open_input(const krtsp_args_request *request)
+    __attribute__((visibility("hidden")));
 
 /* Internal subprocess result codes.  Non-negative values are ordinary child
  * exit statuses. */
@@ -11,11 +15,11 @@
 
 /*
  * Run `path` directly (never through a shell), capture stdout, and enforce a
- * monotonic wall-clock deadline.  stdin and stderr are redirected to
+ * monotonic wall-clock deadline.  stdin uses input_fd when supplied. Otherwise it and stderr use
  * /dev/null.  Output is always NUL-terminated when capacity is nonzero.
  */
 int krtsp_exec_capture(const char *path, char *const argv[], char *output,
-                       size_t capacity, int timeout_ms)
+                       size_t capacity, int timeout_ms, int input_fd)
     __attribute__((visibility("hidden")));
 
 #endif

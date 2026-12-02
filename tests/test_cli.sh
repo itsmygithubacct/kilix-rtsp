@@ -99,4 +99,19 @@ for action in list probe; do
     fi
 done
 
+# The probe's child gets the private manifest on an unlinked descriptor.
+cat >"$scratch/check-input" <<'SCRIPT'
+#!/bin/sh
+set -eu
+test "$(stat -Lc %h /dev/stdin)" = 0
+read -r header
+test "$header" = 'ffconcat version 1.0'
+printf '[STREAM]\ncodec_type=video\nwidth=32\npix_fmt=yuv420p\n[/STREAM]\n'
+SCRIPT
+chmod 700 "$scratch/check-input"
+(umask 077 && printf '%s\n' '[camera "cam1"]' 'main = rtsp://cam1@example.invalid/live' >"$scratch/streams")
+KILIX_RTSP_FFPROBE="$scratch/check-input" "$binary" probe cam1 --config "$scratch/streams" \
+    >"$scratch/stdout" 2>"$scratch/stderr"
+grep -q 'codec_type=video' "$scratch/stdout"
+
 printf 'ok cli validation and probe\n'

@@ -71,7 +71,6 @@ struct krtsp_source {
     unsigned roles;
     bool segment_mkdir;
     char segment_list[512];        /* manifest ffmpeg rewrites per segment */
-    char input_path[512];          /* private ffconcat holding the URL */
     /* The manifest's own mtime is wall-clock; when we last saw it change
      * is monotonic.  Only the second can be compared against the tick,
      * and mixing them is how a clock adjustment becomes a restart loop. */
@@ -180,7 +179,7 @@ static bool probe_segment_mkdir(const char *ffmpeg_path)
         (char *)"muxer=segment", NULL
     };
 
-    return krtsp_exec_capture(ffmpeg_path, argv, output, sizeof(output), 5000) ==
+    return krtsp_exec_capture(ffmpeg_path, argv, output, sizeof(output), 5000, -1) ==
                0 &&
            strstr(output, "strftime_mkdir") != NULL;
 }
@@ -194,7 +193,7 @@ static bool probe_legacy_timeout(const char *ffmpeg_path)
     const char *line;
     int major = 0;
 
-    if (krtsp_exec_capture(ffmpeg_path, argv, output, sizeof(output), 5000) !=
+    if (krtsp_exec_capture(ffmpeg_path, argv, output, sizeof(output), 5000, -1) !=
         0) {
         return false;
     }
@@ -467,54 +466,6 @@ static int open_log_fd(const char *path)
     return fd;
 }
 
-/*
- * Where a credentialed URL is handed to ffmpeg.
- *
- * A URL on the command line is world-readable through /proc for as long
- * as the process lives, so a camera password in argv is a password every
- * local account can read.  The manifest lives in the user's runtime
- * directory, which nobody else can enter, and the file itself is 0600.
- */
-static bool input_manifest_path(krtsp_source *source)
-{
-    static atomic_uint serial;
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    char directory[400];
-    int printed;
-    struct stat info;
-
-    if (source->input_path[0] != '\0') {
-        return true;
-    }
-    if (runtime != NULL && runtime[0] == '/') {
-        printed = snprintf(directory, sizeof(directory), "%s/kilix-rtsp",
-                           runtime);
-    } else {
-        printed = snprintf(directory, sizeof(directory), "/tmp/kilix-rtsp-%u",
-                           (unsigned)geteuid());
-    }
-    if (printed < 0 || (size_t)printed >= sizeof(directory)) {
-        return false;
-    }
-    if (mkdir(directory, 0700) != 0 && errno != EEXIST) {
-        return false;
-    }
-    /* Refuse a directory someone else made or can enter: the point is
-     * that nobody else can read what goes in it. */
-    if (lstat(directory, &info) != 0 || !S_ISDIR(info.st_mode) ||
-        info.st_uid != geteuid() || (info.st_mode & 077) != 0) {
-        return false;
-    }
-    printed = snprintf(source->input_path, sizeof(source->input_path),
-                       "%s/%ld-%u.ffconcat", directory, (long)getpid(),
-                       atomic_fetch_add(&serial, 1u));
-    if (printed < 0 || (size_t)printed >= sizeof(source->input_path)) {
-        source->input_path[0] = '\0';
-        return false;
-    }
-    return true;
-}
-
 typedef struct stderr_relay {
     int in;
     int out;
@@ -623,6 +574,7 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
     sigset_t mask;
     int fds[2] = {-1, -1};
     int err_fd = -1;
+    int input_fd = -1;
     bool decode = (source->roles & (unsigned)KRTSP_ROLE_DECODE) != 0u;
     short flags;
     pid_t pid;
@@ -636,16 +588,16 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
         /* Refuse rather than fall back to argv: a camera that cannot be
          * opened privately is an outage the supervisor retries, while a
          * fallback is a password published to every local account. */
-        if (!input_manifest_path(source) ||
-            !krtsp_write_input_file(&request, source->input_path)) {
+        input_fd = krtsp_open_input(&request);
+        if (input_fd < 0) {
             return -1;
         }
-        request.input_file = source->input_path;
+        request.input_file = "/dev/stdin";
     }
 
     if (krtsp_build_argv(&request, argv, KRTSP_ARGV_MAX, storage,
                          sizeof(storage)) == 0u) {
-        return -1;
+        goto fail;
     }
     argv[0] = source->ffmpeg;
 
@@ -675,8 +627,10 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
     }
     flags = (short)(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
     if (posix_spawnattr_setflags(&attributes, flags) != 0 ||
-        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
-                                         O_RDONLY, 0) != 0 ||
+        (input_fd >= 0
+            ? posix_spawn_file_actions_adddup2(&actions, input_fd, STDIN_FILENO)
+            : posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
+                                               O_RDONLY, 0)) != 0 ||
         posix_spawn_file_actions_adddup2(&actions, err_fd, STDERR_FILENO) != 0 ||
         posix_spawn_file_actions_addclose(&actions, err_fd) != 0) {
         goto actions_fail;
@@ -704,6 +658,7 @@ static pid_t spawn_child(krtsp_source *source, int *read_fd)
         errno = rc;
         goto fail;
     }
+    if (input_fd >= 0) close(input_fd);
     if (decode) {
         (void)close(fds[1]);
         *read_fd = fds[0];
@@ -714,6 +669,7 @@ actions_fail:
     (void)posix_spawnattr_destroy(&attributes);
     (void)posix_spawn_file_actions_destroy(&actions);
 fail:
+    if (input_fd >= 0) close(input_fd);
     if (err_fd >= 0) {
         (void)close(err_fd);
     }
@@ -1113,9 +1069,6 @@ static void free_source_storage(krtsp_source *source)
 {
     if (source == NULL) {
         return;
-    }
-    if (source->input_path[0] != '\0') {
-        (void)unlink(source->input_path);
     }
     krtsp_frame_free(source->frame);
     free(source->owned_record_pattern);
