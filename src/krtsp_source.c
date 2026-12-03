@@ -1178,6 +1178,19 @@ static void *reader_main(void *argument)
         if (!read_full(fd, buffer, source->frame_size)) {
             break;
         }
+        {
+            bool draining;
+
+            pthread_mutex_lock(&source->lock);
+            draining = source->abandon;
+            pthread_mutex_unlock(&source->lock);
+            if (draining) {
+                /* The child is being stopped: empty its pipe so it can
+                 * finish its other outputs, but publish nothing and leave
+                 * the health the supervisor has decided alone. */
+                continue;
+            }
+        }
         if (source->timestamps) {
             /* Recorded under the sequence the publish below will assign,
              * before it, so a consumer never borrows a frame whose entry
@@ -1205,8 +1218,10 @@ static void *reader_main(void *argument)
                 &source->decode_online_since_ms, &not_online, now);
         }
         atomic_store(&source->status, (int)KRTSP_ONLINE);
-        if (source->options.sequential && !wait_for_consumer(source)) {
-            break;
+        if (source->options.sequential) {
+            /* Once stopping or abandoned this no longer waits; the loop
+             * keeps draining until the child's exit ends the pipe. */
+            (void)wait_for_consumer(source);
         }
     }
     return NULL;
@@ -1572,10 +1587,11 @@ static void *supervisor_main(void *argument)
         pid_t to_kill = source->child;
         source->child = -1;
         if (to_kill > 0 || source->stopping) {
-            source->pipe_read = -1;
-            source->stats_read = -1;
             /* A reader waiting for its consumer is not in read(), so
-             * killing the child would not release it. */
+             * killing the child would not release it.  The pipes stay
+             * open until the reader is joined: it drains them to EOF, so
+             * ffmpeg is never stuck on a full pipe while it writes the
+             * segment trailer. */
             source->abandon = true;
             pthread_cond_broadcast(&source->consumed);
         }
