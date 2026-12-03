@@ -27,6 +27,21 @@ wait "$first"
 wait "$second"
 cmp "$dir/cam1" "$dir/live"
 cmp "$dir/cam2" "$dir/live"
+# A shared source with 20 camera frames/s but a nominal rate of 120.
+# Filling the raw pipe at the nominal rate holds up the archive writer.
+mkdir "$dir/shared"
+ffmpeg -nostdin -v error -f lavfi -i testsrc2=s=64x48:r=120:d=2 \
+    -f lavfi -i sine=r=8000:d=2 -vf "select='not(mod(n,6))'" \
+    -fps_mode passthrough -threads 1 -c:v libx264 -bf 0 -c:a pcm_alaw "$dir/shared.mkv"
+"$fixture" "$dir/shared.mkv" "$dir/shared" > "$dir/shared.raw"
+# Forty 64x48 RGBA frames, exactly once each.
+test "$(wc -c < "$dir/shared.raw")" -eq 491520
+if command -v ffprobe >/dev/null; then
+    ffprobe -v error -count_packets -show_entries stream=codec_name,nb_read_packets \
+        -of csv=p=0 "$dir"/shared/*.mkv > "$dir/shared.streams"
+    ffprobe -v error -count_packets -show_entries stream=codec_name,nb_read_packets \
+        -of csv=p=0 "$dir/shared.mkv" | cmp - "$dir/shared.streams"
+fi
 # Variable-rate playback: every frame, in order, at its own time, even for
 # a consumer slower than the decoder, and from a seek as well.
 ffmpeg -nostdin -v error -f lavfi -i testsrc2=s=64x48:r=10 -frames:v 6 \

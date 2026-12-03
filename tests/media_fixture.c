@@ -81,6 +81,7 @@ int main(int argc, char **argv)
     if (argc == 3) {
         request.roles = KRTSP_ROLE_DECODE | KRTSP_ROLE_RECORD;
         request.record_dir = argv[2];
+        request.record_audio = true;
     }
     if (!krtsp_build_argv(&request, args, KRTSP_ARGV_MAX, storage,
                           sizeof(storage))) {

@@ -436,6 +436,14 @@ size_t krtsp_build_argv(
         push_arg(&writer, request->frame_timestamps);
         push_arg(&writer, "-stats_enc_pre_fmt:v");
         push_arg(&writer, "{n} {pts} {tb}");
+    } else if ((roles & (unsigned)KRTSP_ROLE_RECORD) != 0u) {
+        /* A rawvideo pipe defaults to constant frame rate. When RTSP
+         * overestimates that rate, writing duplicate pixels can starve
+         * the segment output. Pass each decoded frame through once.
+         * Older FFmpeg supports -vsync; the archive uses stream copy,
+         * so this only affects the rawvideo encoder. */
+        push_arg(&writer, "-vsync");
+        push_arg(&writer, "passthrough");
     }
 
     /* Frames go to stdout, where a fixed pixel format makes the pipe
