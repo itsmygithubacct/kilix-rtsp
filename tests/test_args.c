@@ -696,11 +696,17 @@ test_record_audio_and_container(void)
      * directory creation, which not every ffmpeg can do. */
     CHECK(has_arg(count, "/tmp/rec/%Y-%m-%d_%H.%M.%S.mkv"));
 
+    CHECK(!has_arg(count, "-copyinkf:a"));
+    CHECK(!has_arg(count, "-max_interleave_delta"));
     request.record_audio = true;
     count = build(&request);
     CHECK(count > 0u);
     /* '?' so a camera without an audio track still records. */
     CHECK(has_pair(count, "-map", "0:a?"));
+    CHECK(has_arg(count, "-copyinkf:a"));
+    CHECK(has_pair(count, "-max_interleave_delta", "500000"));
+    CHECK(has_pair(count, "-segment_format_options",
+                   "cluster_time_limit=500:flush_packets=1:max_interleave_delta=500000"));
 
     request.record_pattern = "%Y/%m/%d.mkv";
     request.segment_seconds = 30;

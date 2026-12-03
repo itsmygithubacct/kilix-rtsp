@@ -475,6 +475,15 @@ size_t krtsp_build_argv(
              * whole process. */
             push_arg(&writer, "-map");
             push_arg(&writer, "0:a?");
+            /* RTP AAC can deliver a whole stream without a key flag.
+             * Start copying audio on its first packet. Video still waits
+             * for a keyframe so the segment is independently playable. */
+            push_arg(&writer, "-copyinkf:a");
+            /* A silent audio track can leave both the segmenter and its
+             * child muxer holding video for their interleave windows.
+             * Bound each queue in microseconds. */
+            push_arg(&writer, "-max_interleave_delta");
+            push_arg(&writer, "500000");
         }
         push_arg(&writer, "-c");
         push_arg(&writer, "copy");
@@ -485,9 +494,10 @@ size_t krtsp_build_argv(
          * buffered Matroska cluster. */
         const char *extension = strrchr(pattern, '.');
         push_arg(&writer, "-segment_format_options");
-        push_arg(&writer, extension && strcasecmp(extension, ".mkv") == 0
-                            ? "cluster_time_limit=500:flush_packets=1"
-                            : "flush_packets=1");
+        push_format(&writer, "%sflush_packets=1%s",
+                    extension && strcasecmp(extension, ".mkv") == 0
+                        ? "cluster_time_limit=500:" : "",
+                    request->record_audio ? ":max_interleave_delta=500000" : "");
         push_arg(&writer, "-segment_time");
         push_format(&writer, "%d", seconds);
         /* Each segment starts at zero, so a file is playable alone rather
