@@ -79,6 +79,7 @@ struct krtsp_source {
 
     unsigned roles;
     bool segment_mkdir;
+    bool fill_timestamps;
     char segment_list[512];        /* manifest ffmpeg rewrites per segment */
     /* The manifest's own mtime is wall-clock; when we last saw it change
      * is monotonic.  Only the second can be compared against the tick,
@@ -204,6 +205,7 @@ const char *krtsp_status_name(krtsp_status status)
 #define PROBE_LEGACY_TIMEOUT 1u
 #define PROBE_SEGMENT_MKDIR 2u
 #define PROBE_FRAME_TIMESTAMPS 4u
+#define PROBE_TIMESTAMP_FILL 8u
 #define PROBE_PATH_MAX 256
 
 typedef struct probe_cache_entry {
@@ -228,6 +230,19 @@ static bool probe_segment_mkdir(const char *ffmpeg_path)
     return krtsp_exec_capture(ffmpeg_path, argv, output, sizeof(output), 5000, -1) ==
                0 &&
            strstr(output, "strftime_mkdir") != NULL;
+}
+
+static bool probe_timestamp_fill(const char *ffmpeg_path)
+{
+    char output[8192];
+    char *argv[] = {
+        (char *)ffmpeg_path, (char *)"-hide_banner", (char *)"-h",
+        (char *)"bsf=setts", NULL
+    };
+
+    return krtsp_exec_capture(ffmpeg_path, argv, output, sizeof(output), 5000, -1) ==
+               0 &&
+           strstr(output, "Bit stream filter setts") != NULL;
 }
 
 /* Every option frame timestamps need, by name, from the binary's own
@@ -391,6 +406,14 @@ bool krtsp_ffmpeg_supports_segment_mkdir(const char *ffmpeg_path)
                         probe_segment_mkdir);
 }
 
+bool krtsp_ffmpeg_supports_timestamp_fill(const char *ffmpeg_path)
+{
+    if (ffmpeg_path == NULL || ffmpeg_path[0] == '\0') {
+        ffmpeg_path = "ffmpeg";
+    }
+    return cached_probe(ffmpeg_path, PROBE_TIMESTAMP_FILL, probe_timestamp_fill);
+}
+
 bool krtsp_ffmpeg_supports_frame_timestamps(const char *ffmpeg_path)
 {
     if (ffmpeg_path == NULL || ffmpeg_path[0] == '\0') {
@@ -477,6 +500,7 @@ static void fill_args_request(const krtsp_source *source,
     request->segment_seconds = source->options.segment_seconds;
     request->record_audio = source->options.record_audio;
     request->segment_mkdir = source->segment_mkdir;
+    request->record_fill_timestamps = source->fill_timestamps;
     request->segment_list = source->segment_list[0] != '\0'
                                 ? source->segment_list
                                 : NULL;
@@ -1798,6 +1822,8 @@ bool krtsp_source_start(
          * spawn outright. */
         source->segment_mkdir =
             krtsp_ffmpeg_supports_segment_mkdir(source->ffmpeg);
+        source->fill_timestamps =
+            krtsp_ffmpeg_supports_timestamp_fill(source->ffmpeg);
         int printed = snprintf(source->segment_list,
                                sizeof(source->segment_list), "%s/.segments",
                                source->options.record_dir);

@@ -69,6 +69,7 @@ void krtsp_args_request_init(krtsp_args_request *request)
     request->segment_seconds = 0;
     request->record_audio = false;
     request->segment_mkdir = false;
+    request->record_fill_timestamps = false;
     request->segment_list = NULL;
     request->record_session = NULL;
     request->input_file = NULL;
@@ -495,6 +496,18 @@ size_t krtsp_build_argv(
         }
         push_arg(&writer, "-c");
         push_arg(&writer, "copy");
+        if (request->record_fill_timestamps) {
+            /* A video packet with neither time takes the decode time if it
+             * has one, else follows the last packet written - 0 for the
+             * first, which is where RTSP input starts the clock anyway.
+             * Commas inside a filter's options are escaped for the
+             * bitstream filter list parser. */
+            push_arg(&writer, "-bsf:v");
+            push_arg(&writer, "setts=pts=if(eq(PTS\\,NOPTS)\\,"
+                              "if(eq(DTS\\,NOPTS)\\,"
+                              "if(eq(PREV_OUTPTS\\,NOPTS)\\,0\\,PREV_OUTPTS+1)\\,"
+                              "DTS)\\,PTS)");
+        }
         push_arg(&writer, "-f");
         push_arg(&writer, "segment");
         /* Make progress observable between keyframes even on quiet,

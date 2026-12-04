@@ -263,6 +263,16 @@ to create directories. Not every ffmpeg can: **5.1 has `-strftime` but not
 segment starts failing. `krtsp_ffmpeg_supports_segment_mkdir()` reports whether
 a hierarchical one is safe on the binary in use.
 
+FFmpeg's RTSP input leaves the first packet of a session without a timestamp.
+When that packet is a keyframe - typical of a camera with B-frames reached
+through an on-demand relay - a stream copy hands it to the Matroska muxer,
+which refuses it ("Can't write packet with unknown timestamp") and ends the
+whole process, losing the seconds until its restart at every start. Where the
+binary has the `setts` bitstream filter (ffmpeg 4.4 and later,
+`krtsp_ffmpeg_supports_timestamp_fill()`), `krtsp_source` sets
+`record_fill_timestamps`, and such a packet is given the time the stream starts
+from instead. Only timestamps change; the archived bytes are the camera's.
+
 Health is tracked per role. A camera can deliver frames while its segmenter is
 stuck on a full disk, or write segments after the decode pipe has stopped, so
 each sink has its own staleness timer and `krtsp_source_status()` reports the

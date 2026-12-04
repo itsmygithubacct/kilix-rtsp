@@ -77,6 +77,20 @@ static bool test_capabilities_are_cached(void)
     CHECK(krtsp_ffmpeg_supports_segment_mkdir(fake_path()));
     CHECK(krtsp_ffmpeg_supports_segment_mkdir(fake_path()));
     CHECK(line_count(log_path) == 2);
+    (void)setenv("FAKE_FFMPEG_SETTS", "1", 1);
+    CHECK(krtsp_ffmpeg_supports_timestamp_fill(fake_path()));
+    CHECK(krtsp_ffmpeg_supports_timestamp_fill(fake_path()));
+    CHECK(line_count(log_path) == 3);
+    (void)unsetenv("FAKE_FFMPEG_SETTS");
+    {
+        /* Another spelling of the path is another cache entry: a binary
+         * without the filter is not offered it. */
+        char other[PATH_MAX];
+
+        (void)snprintf(other, sizeof(other), "%s%s", fake_path()[0] == '/' ? "/." : "./",
+                       fake_path());
+        CHECK(!krtsp_ffmpeg_supports_timestamp_fill(other));
+    }
 
     (void)unsetenv("FAKE_FFMPEG_PROBE_LOG");
     (void)unlink(log_path);

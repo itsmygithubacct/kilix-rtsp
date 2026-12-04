@@ -27,6 +27,7 @@
  *                                 garbage  emit FRAMES then a byte count
  *                                          that is not a frame multiple
  *                                 startfail exit 1 immediately
+ *   FAKE_FFMPEG_SETTS             1 claims the setts bitstream filter
  *   FAKE_FFMPEG_STARTUP_MS        delay before the first frame (default 0),
  *                                 for exercising the startup grace period
  *   FAKE_FFMPEG_LOG               append a line per run, to prove restarts
@@ -351,6 +352,16 @@ int main(int argc, char **argv)
             (void)printf("  -strftime          <boolean>    E..........\n");
             if (env_int("FAKE_FFMPEG_MKDIR", 0) != 0) {
                 (void)printf("  -strftime_mkdir    <boolean>    E..........\n");
+            }
+            return 0;
+        }
+        if (strcmp(argv[index], "-h") == 0 && index + 1 < argc &&
+            strncmp(argv[index + 1], "bsf=", 4u) == 0) {
+            log_probe("bsf");
+            if (env_int("FAKE_FFMPEG_SETTS", 0) != 0) {
+                (void)printf("Bit stream filter setts\n");
+            } else {
+                (void)printf("Unknown bit stream filter '%s'.\n", argv[index + 1] + 4);
             }
             return 0;
         }

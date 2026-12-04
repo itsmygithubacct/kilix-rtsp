@@ -741,6 +741,39 @@ test_segment_mkdir_is_opt_in(void)
     return true;
 }
 
+/* The archive's timestamp fill is a setts bitstream filter on the
+ * segment output only, after the stream copy is chosen and before the
+ * muxer; ffmpeg before 4.4 lacks the filter, so it is opt-in. */
+static bool
+test_timestamp_fill_is_opt_in(void)
+{
+    krtsp_args_request request;
+    size_t count;
+    size_t bsf = 0u, copy = 0u, muxer = 0u;
+
+    krtsp_args_request_init(&request);
+    request.url = sample_url;
+    request.roles = (unsigned)KRTSP_ROLE_RECORD;
+    request.record_dir = "/tmp/rec";
+    count = build(&request);
+    CHECK(count > 0u);
+    CHECK(!has_arg(count, "-bsf:v"));
+
+    request.record_fill_timestamps = true;
+    count = build(&request);
+    CHECK(count > 0u);
+    for (size_t i = 0u; i + 1u < count; i++) {
+        if (strcmp(argv[i], "-c") == 0 && strcmp(argv[i + 1], "copy") == 0) copy = i;
+        if (strcmp(argv[i], "-bsf:v") == 0) bsf = i;
+        if (strcmp(argv[i], "-f") == 0 && strcmp(argv[i + 1], "segment") == 0) muxer = i;
+    }
+    CHECK(copy > 0u && bsf > copy && muxer > bsf);
+    CHECK(strcmp(argv[bsf + 1],
+                 "setts=pts=if(eq(PTS\\,NOPTS)\\,if(eq(DTS\\,NOPTS)\\,"
+                 "if(eq(PREV_OUTPTS\\,NOPTS)\\,0\\,PREV_OUTPTS+1)\\,DTS)\\,PTS)") == 0);
+    return true;
+}
+
 static bool
 test_segment_list_is_opt_in(void)
 {
@@ -944,6 +977,7 @@ main(void)
         {"record only never decodes", test_record_only_never_decodes},
         {"record audio and container", test_record_audio_and_container},
         {"segment mkdir is opt in", test_segment_mkdir_is_opt_in},
+        {"timestamp fill is opt in", test_timestamp_fill_is_opt_in},
         {"segment list is opt in", test_segment_list_is_opt_in},
         {"role rejections", test_role_rejections},
         {"url redaction", test_url_redaction},

@@ -274,6 +274,20 @@ typedef struct krtsp_args_request {
     bool segment_mkdir;
 
     /*
+     * Give the archive a timestamp for a video packet that arrives with
+     * none, instead of letting the muxer abort on it ("Can't write packet
+     * with unknown timestamp").  FFmpeg's RTSP input leaves the first
+     * packet of a session untimed; when that packet is a keyframe - a
+     * camera with B-frames behind an on-demand relay delivers exactly
+     * that - the stream copy hands it to the muxer and the whole recording
+     * process dies, to be restarted seconds later.  Timestamps only: the
+     * packets' bytes are copied untouched.  Uses the setts bitstream
+     * filter (ffmpeg 4.4 and later), so set it from
+     * krtsp_ffmpeg_supports_timestamp_fill(); krtsp_source does.
+     */
+    bool record_fill_timestamps;
+
+    /*
      * Optional manifest ffmpeg rewrites as each segment completes.
      *
      * It exists so a supervisor can tell whether recording is still
@@ -790,6 +804,12 @@ bool krtsp_ffmpeg_needs_legacy_timeout(const char *ffmpeg_path);
  * should check the same thing rather than discover it overnight.
  */
 bool krtsp_ffmpeg_supports_segment_mkdir(const char *ffmpeg_path);
+
+/*
+ * Whether this ffmpeg has the setts bitstream filter, which
+ * record_fill_timestamps needs.  Probed once per binary.
+ */
+bool krtsp_ffmpeg_supports_timestamp_fill(const char *ffmpeg_path);
 
 /*
  * Whether this ffmpeg can report per-frame timestamps
