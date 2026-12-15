@@ -72,6 +72,7 @@ test_defaults(void)
 
     krtsp_args_request_init(&request);
     CHECK(request.low_latency);
+    CHECK(!request.strict_decode);
     CHECK(request.pixfmt == KRTSP_PIXFMT_RGBA);
     CHECK(!request.legacy_timeout_flag);
 
@@ -90,6 +91,7 @@ test_defaults(void)
     CHECK(count_arg(count, "-fflags") == 1u);
     CHECK(has_pair(count, "-avoid_negative_ts", "make_zero"));
     CHECK(has_pair(count, "-threads", "2"));
+    CHECK(!has_arg(count, "-err_detect:v"));
     CHECK(has_arg(count, "-nostdin"));
 
     /* Display, not recording: low latency on, no wallclock timestamps. */
@@ -340,6 +342,37 @@ test_scale_and_fps(void)
                              sizeof(storage));
     CHECK(count > 0u);
     CHECK(has_pair(count, "-vf", "fps=10"));
+    return true;
+}
+
+static bool
+test_strict_decode(void)
+{
+    krtsp_args_request request;
+    krtsp_args_request_init(&request);
+    request.url = sample_url;
+    request.strict_decode = true;
+    request.record_dir = "/tmp/rec";
+
+    const unsigned modes[] = {KRTSP_ROLE_DECODE, KRTSP_ROLE_RECORD,
+                              KRTSP_ROLE_DECODE | KRTSP_ROLE_RECORD};
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        request.roles = modes[i];
+        size_t count = build(&request);
+        CHECK(count > 0u);
+        size_t input = 0;
+        while (input < count && strcmp(argv[input], "-i") != 0) ++input;
+        CHECK(input < count);
+        if (request.roles & KRTSP_ROLE_DECODE) {
+            CHECK(has_pair(input, "-threads", "1"));
+            CHECK(has_pair(input, "-err_detect:v", "explode"));
+            CHECK(count_arg(count, "-err_detect:v") == 1u);
+        } else {
+            CHECK(!has_arg(count, "-err_detect:v"));
+            CHECK(has_pair(input, "-threads", "2"));
+        }
+        if (request.roles & KRTSP_ROLE_RECORD) CHECK(has_pair(count, "-c", "copy"));
+    }
     return true;
 }
 
@@ -930,6 +963,7 @@ test_frame_timestamps_are_opt_in(void)
     request.fps_cap = 5;
     request.letterbox = true;
     request.roles = (unsigned)(KRTSP_ROLE_DECODE | KRTSP_ROLE_RECORD);
+    request.strict_decode = true;
     request.record_dir = "/tmp/recordings";
     request.record_audio = true;
     request.segment_mkdir = true;
@@ -971,6 +1005,7 @@ main(void)
          test_pixel_format_follows_the_consumer},
         {"scale and fps", test_scale_and_fps},
         {"low latency off", test_low_latency_off},
+        {"strict video decoding", test_strict_decode},
         {"legacy timeout flag", test_legacy_timeout_flag},
         {"rejections", test_rejections},
         {"record role adds a copy sink", test_record_role_adds_a_copy_sink},

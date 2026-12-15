@@ -339,6 +339,9 @@ typedef struct krtsp_args_request {
      * server.
      */
     const krtsp_tls_policy *tls;
+    /* Decode video serially and reject damaged frames. Off by default.
+     * The copy sink still receives the original packets. */
+    bool strict_decode;
 } krtsp_args_request;
 
 /* Bounds for krtsp_build_argv() callers sizing their own storage.
@@ -705,6 +708,10 @@ typedef struct krtsp_source_options {
      * reconnection is checked again.
      */
     const krtsp_tls_policy *tls;
+    /* For motion consumers where decoder concealment can look like motion.
+     * Uses one decoding thread, so check throughput on high resolution feeds.
+     * Off by default. Ignored for record-only sources. */
+    bool strict_decode;
 } krtsp_source_options;
 
 void krtsp_source_options_init(krtsp_source_options *options);

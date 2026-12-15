@@ -165,6 +165,7 @@ void krtsp_source_options_init(krtsp_source_options *options)
     options->fps_cap = 0;
     options->pixfmt = KRTSP_PIXFMT_RGBA;
     options->low_latency = true;
+    options->strict_decode = false;
     options->realtime = true;
     options->seek_seconds = 0;
     options->letterbox = false;
@@ -490,6 +491,7 @@ static void fill_args_request(const krtsp_source *source,
     request->fps_cap = source->options.fps_cap;
     request->pixfmt = source->options.pixfmt;
     request->low_latency = source->options.low_latency;
+    request->strict_decode = source->options.strict_decode;
     request->realtime = source->options.realtime;
     request->seek_seconds = source->options.seek_seconds;
     request->letterbox = source->options.letterbox;

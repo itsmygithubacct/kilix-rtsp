@@ -57,6 +57,7 @@ void krtsp_args_request_init(krtsp_args_request *request)
     request->height = 0;
     request->fps_cap = 0;
     request->low_latency = true;
+    request->strict_decode = false;
     /* A local file behaves like a camera unless told otherwise. */
     request->realtime = true;
     request->seek_seconds = 0;
@@ -255,8 +256,16 @@ size_t krtsp_build_argv(
     push_arg(&writer, "-hide_banner");
     push_arg(&writer, "-loglevel");
     push_arg(&writer, "warning");
+    /* Frame threading can propagate a damaged reference to later pictures
+     * before the decoder reports the error. Keep this an input option so
+     * the archive continues to copy the camera's packets. */
+    bool strict = request->strict_decode && (roles & (unsigned)KRTSP_ROLE_DECODE);
     push_arg(&writer, "-threads");
-    push_arg(&writer, "2");
+    push_arg(&writer, strict ? "1" : "2");
+    if (strict) {
+        push_arg(&writer, "-err_detect:v");
+        push_arg(&writer, "explode");
+    }
     /* Without this ffmpeg competes with the viewer for terminal input. */
     push_arg(&writer, "-nostdin");
 
