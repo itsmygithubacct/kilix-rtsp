@@ -889,6 +889,7 @@ static void *relay_main(void *argument)
 {
     krtsp_tls_relay *relay = argument;
     sigset_t pipe_only;
+    bool pending_client = false;
 
     sigemptyset(&pipe_only);
     sigaddset(&pipe_only, SIGPIPE);
@@ -906,6 +907,15 @@ static void *relay_main(void *argument)
                 close_connection(relay->connections[i]);
                 relay->connections[i] = NULL;
             }
+        }
+        /* A reconnect and the previous client's EOF can arrive together.
+         * Release the old session before opening the next one. A camera
+         * serving one session at a time can otherwise wait for the first
+         * to close while we wait for the second handshake. */
+        if (pending_client) {
+            pending_client = false;
+            accept_client(relay);
+            continue;
         }
         items[count] = (struct pollfd){relay->wake[0], POLLIN, 0};
         owner[count] = NULL;
@@ -960,9 +970,7 @@ static void *relay_main(void *argument)
                 owner[i]->camera_hung_up = true;
             }
         }
-        if ((items[1].revents & POLLIN) != 0) {
-            accept_client(relay);
-        }
+        pending_client = (items[1].revents & POLLIN) != 0;
     }
     for (size_t i = 0u; i < RELAY_CONNECTIONS; ++i) {
         close_connection(relay->connections[i]);

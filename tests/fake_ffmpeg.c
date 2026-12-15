@@ -15,6 +15,8 @@
  *   FAKE_FFMPEG_FRAMES            frames to emit, -1 = forever (default -1)
  *   FAKE_FFMPEG_DELAY_MS          pause between frames (default 10)
  *   FAKE_FFMPEG_MODE              normal   emit frames, exit 0
+ *                                 trailer  take time to finish a segment
+ *                                          on orderly shutdown
  *                                 die      emit FRAMES then exit 1
  *                                 silent   emit FRAMES then sleep forever,
  *                                          holding the pipe open - the
@@ -62,6 +64,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <sys/socket.h>
 #include <stdio.h>
@@ -69,6 +72,14 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t finishing;
+
+static void finish_segment(int signum)
+{
+    (void)signum;
+    finishing = 1;
+}
 
 static long long now_ms(void)
 {
@@ -482,9 +493,19 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    if (strcmp(mode, "trailer") == 0) {
+        struct sigaction action = {0};
+
+        action.sa_handler = finish_segment;
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGTERM, &action, NULL) != 0) {
+            free(frame);
+            return 2;
+        }
+    }
     sleep_ms(startup_ms);
 
-    while (frames < 0 || emitted < frames) {
+    while (!finishing && (frames < 0 || emitted < frames)) {
         if (segment_list != NULL && (segments < 0 || written < segments)) {
             long long now = now_ms();
 
@@ -521,6 +542,11 @@ int main(int argc, char **argv)
         sleep_ms(delay_ms);
     }
 
+    if (finishing) {
+        sleep_ms(300);
+        free(frame);
+        return 0;
+    }
     if (strcmp(mode, "die") == 0) {
         (void)fprintf(stderr, "fake-ffmpeg: exiting after %d frames\n", emitted);
         free(frame);

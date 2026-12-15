@@ -592,12 +592,13 @@ static bool test_each_connection_is_checked(void)
     camera_url(&cam, "localhost", url, sizeof(url));
     CHECK(krtsp_tls_relay_start(&relay, url, &policy, local, sizeof(local),
                                 error, sizeof(error)));
-    exchange(local, reply, sizeof(reply));
-    CHECK(strcmp(reply, "RTSP/1.0 404 Not Found") == 0);
-    /* A second, checked connection is fine. */
-    exchange(local, reply, sizeof(reply));
-    CHECK(strcmp(reply, "RTSP/1.0 404 Not Found") == 0);
-    CHECK(atomic_load(&cam.handshakes) == 2);
+    /* This camera serves one connection at a time. Reconnect immediately
+     * so the new client can arrive with the previous client's EOF. */
+    for (int i = 1; i <= 5; i++) {
+        exchange(local, reply, sizeof(reply));
+        CHECK(strcmp(reply, "RTSP/1.0 404 Not Found") == 0);
+        CHECK(atomic_load(&cam.handshakes) == i);
+    }
 
     camera_serve(&cam, "self");
     sleep_ms(100);

@@ -654,6 +654,10 @@ test_wedged_segmenter_is_detected_while_frames_flow(void)
     if (!make_record_dir(dir, sizeof(dir), "wedge")) {
         return false;
     }
+    /* STALE lasts until the child exits. Simulate its trailer flush so
+     * the status remains observable across several polls, even if the
+     * child would otherwise exit before the first waitpid. */
+    configure_fake("trailer", -1, 10);
     (void)setenv("FAKE_FFMPEG_SEGMENTS", "2", 1);
     (void)setenv("FAKE_FFMPEG_SEGMENT_MS", "100", 1);
 
@@ -700,6 +704,7 @@ test_overall_status_takes_the_worse_role(void)
     if (!make_record_dir(dir, sizeof(dir), "worse")) {
         return false;
     }
+    configure_fake("normal", -1, 10);
     (void)setenv("FAKE_FFMPEG_SEGMENTS", "1", 1);
     (void)setenv("FAKE_FFMPEG_SEGMENT_MS", "50", 1);
 
