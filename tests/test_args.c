@@ -902,6 +902,7 @@ test_input_file_keeps_the_url_off_argv(void)
     CHECK(strstr(body, "file 'rtsp://operator:it%27s@") != NULL);
     CHECK(strstr(body, "option rtsp_transport tcp\n") != NULL);
     CHECK(strstr(body, "option timeout 10000000\n") != NULL);
+    CHECK(strstr(body, "fpsprobesize") == NULL);
 
     request.url = sample_url;
     request.input_file = "/run/user/1/kilix-rtsp/1-0.ffconcat";
@@ -914,6 +915,90 @@ test_input_file_keeps_the_url_off_argv(void)
     CHECK(has_pair(count, "-f", "concat"));
     CHECK(has_pair(count, "-i", "/run/user/1/kilix-rtsp/1-0.ffconcat"));
     CHECK(!has_arg(count, "-rtsp_transport"));
+    return true;
+}
+
+static bool
+test_numbered_rtsp_probe(void)
+{
+    krtsp_args_request request;
+    char directory[] = "/tmp/krtsp-probe-XXXXXX";
+    char path[128];
+    char body[1024];
+    size_t count, length, probe, input;
+    FILE *file;
+
+    krtsp_args_request_init(&request);
+    request.url = sample_url;
+    request.roles = KRTSP_ROLE_RECORD;
+    request.record_dir = "/tmp/recordings";
+    count = build(&request);
+    CHECK(count > 0u && !has_arg(count, "-fpsprobesize"));
+
+    request.record_session = "recording";
+    count = build(&request);
+    CHECK(count > 0u && has_pair(count, "-fpsprobesize", "2"));
+    CHECK(has_pair(count, "-c", "copy"));
+    CHECK(!has_arg(count, "-analyzeduration"));
+
+    /* Check the input inside the manifest and its outer demuxer.
+     * Exercise the argument budget with both output sinks enabled. */
+    CHECK(mkdtemp(directory) != NULL);
+    (void)snprintf(path, sizeof(path), "%s/source.ffconcat", directory);
+    request.input_file = path;
+    request.roles |= KRTSP_ROLE_DECODE;
+    request.width = 640;
+    request.height = 360;
+    request.letterbox = true;
+    request.strict_decode = true;
+    request.frame_timestamps = "pipe:3";
+    request.record_fill_timestamps = true;
+    request.record_audio = true;
+    request.segment_list = "/tmp/recordings/.segments";
+    CHECK(krtsp_write_input_file(&request, path));
+    file = fopen(path, "r");
+    CHECK(file != NULL);
+    length = fread(body, 1u, sizeof(body) - 1u, file);
+    CHECK(fclose(file) == 0);
+    CHECK(unlink(path) == 0);
+    CHECK(rmdir(directory) == 0);
+    body[length] = '\0';
+    CHECK(strstr(body, "option fpsprobesize 2\n") != NULL);
+    CHECK(strstr(body, "analyzeduration") == NULL);
+    count = build(&request);
+    CHECK(count > 0u && has_pair(count, "-fpsprobesize", "2"));
+    CHECK(count_arg(count, "-fpsprobesize") == 1u);
+    CHECK(!has_arg(count, "-analyzeduration"));
+    CHECK(has_pair(count, "-map", "0:a?"));
+    CHECK(has_pair(count, "-c", "copy"));
+    CHECK(has_pair(count, "-err_detect:v", "explode"));
+    CHECK(has_pair(count, "-i", path));
+    probe = input = count;
+    for (size_t i = 0; i < count; ++i) {
+        if (strcmp(argv[i], "-fpsprobesize") == 0) {
+            probe = i;
+        }
+        if (strcmp(argv[i], "-i") == 0) {
+            input = i;
+        }
+    }
+    CHECK(probe < input && input < count);
+
+    request.input_file = NULL;
+    request.record_pattern = "fixed-%Y-%m-%d.mkv";
+    count = build(&request);
+    CHECK(count > 0u && !has_arg(count, "-fpsprobesize"));
+    request.record_pattern = NULL;
+    request.url = "http://example.invalid/feed";
+    count = build(&request);
+    CHECK(count > 0u && !has_arg(count, "-fpsprobesize"));
+    request.url = "movie.mkv";
+    count = build(&request);
+    CHECK(count > 0u && !has_arg(count, "-fpsprobesize"));
+    request.url = sample_url;
+    request.roles = KRTSP_ROLE_DECODE;
+    count = build(&request);
+    CHECK(count > 0u && !has_arg(count, "-fpsprobesize"));
     return true;
 }
 
@@ -1019,6 +1104,7 @@ main(void)
         {"password escaping", test_password_escaping},
         {"argv escapes the url", test_argv_escapes_the_url},
         {"log text is redacted", test_log_text_is_redacted},
+        {"numbered RTSP probe", test_numbered_rtsp_probe},
         {"input file keeps the url off argv",
          test_input_file_keeps_the_url_off_argv},
         {"frame timestamps are opt in", test_frame_timestamps_are_opt_in},

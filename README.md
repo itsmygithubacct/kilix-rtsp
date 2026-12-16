@@ -236,6 +236,13 @@ next: `open <n> <start-ns>` when the muxer opens segment *n* and
 wall-clock start and end live; read them with `krtsp_segments_list()`, never
 from the name.
 
+The muxer can write pictures that FFmpeg buffered before it opened the
+first file. For numbered RTSP recordings, both the RTSP input and the
+optional concat demuxer use a two-frame budget for estimating the frame
+rate. This reduces the delay on startup and reconnect while leaving codec
+and audio discovery enabled. The index still reflects the recorder's
+clock, so its times can differ from the timestamps on the camera.
+
 The index file is also the session's lease: it is `flock()`ed for the life
 of the session and the lock is shared with the ffmpeg child, so it is held
 while either process lives. `krtsp_segment.finalized` follows from it. A

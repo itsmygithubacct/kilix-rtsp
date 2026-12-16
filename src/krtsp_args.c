@@ -181,6 +181,20 @@ static void push_format(arg_writer *w, const char *format, ...)
     push_arg(w, scratch);
 }
 
+/* The session index starts when the muxer opens the first file, but
+ * stream copy also writes frames saved during input probing. Limit the
+ * frame rate estimate at both input layers so the first pictures stay
+ * close to their indexed times. Keep the full analysis window for codec
+ * parameters and late audio tracks. */
+#define RECORD_FPS_PROBE "2"
+
+static bool numbered_recording(const krtsp_args_request *request)
+{
+    return (request->roles & (unsigned)KRTSP_ROLE_RECORD) != 0u &&
+           (request->record_pattern == NULL || request->record_pattern[0] == '\0') &&
+           request->record_session != NULL && request->record_session[0] != '\0';
+}
+
 size_t krtsp_build_argv(
     const krtsp_args_request *request,
     char **argv,
@@ -351,6 +365,10 @@ size_t krtsp_build_argv(
         push_arg(&writer, "-flags");
         push_arg(&writer, "low_delay");
     }
+    if (network_input && numbered_recording(request)) {
+        push_arg(&writer, "-fpsprobesize");
+        push_arg(&writer, RECORD_FPS_PROBE);
+    }
     push_arg(&writer, "-i");
     if ((network_input || is_http_url(request->url)) && request->input_file != NULL) {
         push_arg(&writer, request->input_file);
@@ -478,8 +496,7 @@ size_t krtsp_build_argv(
          * the muxer truncates whatever already has the name it opens, and
          * a clock name repeats on a fast rotation, a reconnect or a clock
          * stepped back.  The times live in the session's index. */
-        const bool numbered = !custom && request->record_session != NULL &&
-                              request->record_session[0] != '\0';
+        const bool numbered = numbered_recording(request);
         const char *pattern = custom ? request->record_pattern
                                      : "%Y-%m-%d_%H.%M.%S.mkv";
         int seconds = request->segment_seconds > 0
@@ -843,12 +860,14 @@ static bool format_input(const krtsp_args_request *request, bool tcp, char *body
                        "option user_agent kilix-rtsp/%d.%d.%d\n"
                        "%s"
                        "option %s 10000000\n"
-                       "%s%s%s%s",
+                       "%s%s%s%s%s",
                        quoted, KILIX_RTSP_VERSION_MAJOR,
                        KILIX_RTSP_VERSION_MINOR, KILIX_RTSP_VERSION_PATCH,
                        tcp && is_rtsp_url(request->url) ? "option rtsp_transport tcp\n" : "",
                        is_http_url(request->url) ? "rw_timeout" :
                        request->legacy_timeout_flag ? "stimeout" : "timeout",
+                       is_rtsp_url(request->url) && numbered_recording(request)
+                           ? "option fpsprobesize " RECORD_FPS_PROBE "\n" : "",
                        https_verified(request->url, request->tls)
                            ? "option tls_verify 1\n" : "",
                        ca_option ? "option ca_file " : "",
